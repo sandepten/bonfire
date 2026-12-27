@@ -38,6 +38,9 @@ pub struct UiState {
     pub covers_dirty: bool = true
     pub profile_form_open: bool = false
     pub profile_name: str = ""
+    pub busy: bool = false
+    pub busy_label: str = ""
+    pub busy_slug: str = ""
 }
 
 /// Messages raised by the views.
@@ -120,6 +123,67 @@ pub fn refresh_all(mut s: UiState) needs { std.sys.Fs } {
             s.snapshots.clear()
         }
     }
+}
+
+/// Reloads one game manifest and its status without rescanning the rest of the vault.
+/// Falls back to the in-memory game when the manifest can no longer be read.
+pub fn refresh_game(mut s: UiState, ix: u64) needs { std.sys.Fs } {
+    if ix >= s.games.len() {
+        return
+    }
+    let slug = s.games[ix].slug.clone()
+    let fallback = s.games[ix].clone()
+    let reloaded = ui_load_game_fallback(s.cfg, slug, fallback)
+    s.games[ix] = move reloaded
+    let pid = effective_active_profile(s.games[ix])
+    let status = inspect_game_profile_status(s.cfg, s.games[ix], pid)
+    if ix < s.statuses.len() {
+        s.statuses[ix] = status
+    } else if ix == s.statuses.len() {
+        s.statuses.push(status)
+    }
+    if s.selected is .Some(sel) && sel == ix {
+        s.snapshots = list_profile_snapshots(s.cfg, s.games[ix].slug, pid)
+    }
+    s.activity = load_activity(s.cfg)
+    s.drive_mounted = is_drive_mounted(s.cfg)
+}
+
+priv fn ui_load_game_fallback(cfg: Config, slug: str, fallback: Game) -> Game needs { std.sys.Fs } {
+    let loaded = try { Option.Some(load_game(cfg, slug)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    match loaded {
+        .Some(game) => game
+        .None => fallback
+    }
+}
+
+pub fn ui_game_index_for_slug(s: UiState, slug: str) -> Option<u64> {
+    for i in 0..s.games.len() {
+        if s.games[i].slug == slug {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ui_snapshot_target(s: UiState, ix: u64) -> (str, str) {
+    if s.selected is .Some(sel) && sel == ix && ix < s.games.len() {
+        let g = s.games[ix]
+        let pid = effective_active_profile(g)
+        return (g.slug.clone(), pid.clone())
+    }
+    ("", "")
+}
+
+priv fn ui_snapshots_for_target(cfg: Config, snap_slug: str, snap_profile: str) -> Vec<SnapshotInfo> needs { std.sys.Fs } {
+    if snap_slug.len() == 0u64 {
+        return []
+    }
+    list_profile_snapshots(cfg, snap_slug, snap_profile)
 }
 
 /// Number of games currently showing uploaded poster artwork.
@@ -267,6 +331,52 @@ pub fn ui_set_toast(mut s: UiState, tone: ToastTone, message: str) {
     s.toast = .Some(UiToast { tone, message: message.clone() })
 }
 
+fn ui_busy_prefix(s: UiState, prefix: str) -> bool {
+    s.busy && s.busy_label.starts_with(prefix)
+}
+
+/// Refuses a duplicate mutation while a background job is running and tells the user why.
+fn ui_busy_blocked(mut s: UiState) -> bool {
+    if !s.busy {
+        return false
+    }
+    let message = if s.busy_label.len() > 0u64 {
+        "${s.busy_label} Please wait for the background job to finish."
+    } else {
+        "A background job is already running. Please wait for it to finish."
+    }
+    ui_set_toast(mut s, .Info, message)
+    true
+}
+
+pub fn fetch_posters_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Fetching") { "Fetching…" } else { "Fetch Posters" }
+}
+
+pub fn scan_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Scanning") { "Scanning…" } else { "Scan" }
+}
+
+pub fn sync_all_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Syncing") { "Syncing…" } else { "Sync All" }
+}
+
+pub fn sync_now_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Syncing") { "Syncing…" } else { "Sync Now" }
+}
+
+pub fn snapshot_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Snapshotting") { "Snapshotting…" } else { "Snapshot" }
+}
+
+pub fn restore_label(s: UiState) -> str {
+    if ui_busy_prefix(s, "Restoring") { "Restoring…" } else { "Restore" }
+}
+
+pub fn refresh_label(s: UiState, idle_label: str) -> str {
+    if ui_busy_prefix(s, "Refreshing") { "Refreshing…" } else { idle_label.clone() }
+}
+
 /// Pure navigation: updates local state and returns the one side effect the handler should run.
 pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
     match move msg {
@@ -309,16 +419,31 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
             s.toast = .None
             UiEffect.None
         }
-        .Refresh => UiEffect.Refresh
-        .Scan => UiEffect.Scan
-        .SyncAll => UiEffect.SyncAll
+        .Refresh => {
+            if ui_busy_blocked(mut s) { UiEffect.None } else { UiEffect.Refresh }
+        }
+        .Scan => {
+            if ui_busy_blocked(mut s) { UiEffect.None } else { UiEffect.Scan }
+        }
+        .SyncAll => {
+            if ui_busy_blocked(mut s) { UiEffect.None } else { UiEffect.SyncAll }
+        }
         .SyncGame(ix, dir) => {
+            if ui_busy_blocked(mut s) {
+                return UiEffect.None
+            }
             if ix < s.games.len() { UiEffect.Sync(ix, dir) } else { UiEffect.None }
         }
         .SnapshotGame(ix) => {
+            if ui_busy_blocked(mut s) {
+                return UiEffect.None
+            }
             if ix < s.games.len() { UiEffect.Snapshot(ix) } else { UiEffect.None }
         }
         .RestoreSnapshot(ix, six) => {
+            if ui_busy_blocked(mut s) {
+                return UiEffect.None
+            }
             if ix < s.games.len() && six < s.snapshots.len() {
                 UiEffect.Restore(ix, six)
             } else {
@@ -489,7 +614,56 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
             }
             UiEffect.RemoveProfile(ix, move pid)
         }
-        .FetchPosters => UiEffect.FetchPosters
+        .FetchPosters => {
+            if ui_busy_blocked(mut s) { UiEffect.None } else { UiEffect.FetchPosters }
+        }
+    }
+}
+
+fn ui_sync_toast(res: SyncResult, title: str) -> UiToast {
+    if res.ok {
+        let tone: ToastTone = if res.conflicts > 0u64 { .Warn } else { .Ok }
+        let message = if res.conflicts > 0u64 {
+            "Synced ${title} with ${res.conflicts} conflicts (pushed ${res.pushed}, pulled ${res.pulled})"
+        } else {
+            "Synced ${title} (pushed ${res.pushed}, pulled ${res.pulled})"
+        }
+        UiToast { tone, message }
+    } else {
+        let message = if res.message.len() > 0u64 {
+            "Sync failed for ${title}: ${res.message}"
+        } else {
+            "Sync failed for ${title}."
+        }
+        UiToast { tone: .Error, message: message }
+    }
+}
+
+fn ui_restore_toast(res: SyncResult, title: str) -> UiToast {
+    if res.ok {
+        let message = if res.message.len() > 0u64 {
+            "Restored ${title}: ${res.message}"
+        } else {
+            "Restored ${title} from snapshot."
+        }
+        UiToast { tone: .Ok, message: message }
+    } else {
+        let message = if res.message.len() > 0u64 {
+            "Restore failed for ${title}: ${res.message}"
+        } else {
+            "Could not restore ${title} from snapshot."
+        }
+        UiToast { tone: .Error, message: message }
+    }
+}
+
+fn ui_posters_toast(total_games: u64, ready: u64, fresh: u64, missed: u64) -> UiToast {
+    if total_games == 0u64 {
+        UiToast { tone: .Warn, message: "No games in the vault to fetch posters for." }
+    } else if ready == 0u64 {
+        UiToast { tone: .Warn, message: "Could not fetch posters (${missed} missed). Check cover URLs or network." }
+    } else {
+        UiToast { tone: .Ok, message: "Fetched ${fresh} new posters (${ready} total cached)" }
     }
 }
 
@@ -513,22 +687,12 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
         }
         .Sync(ix, dir) => {
             if ix < s.games.len() {
+                let title = s.games[ix].title.clone()
                 let pid = effective_active_profile(s.games[ix])
                 let res = execute_profile_sync(s.cfg, s.games[ix], pid, dir, false)
-                let tone: ToastTone = if res.ok {
-                    if res.conflicts > 0u64 { .Warn } else { .Ok }
-                } else {
-                    .Error
-                }
-                let message = if res.message.len() > 0u64 {
-                    res.message.clone()
-                } else if res.ok {
-                    "${s.games[ix].title} synced."
-                } else {
-                    "Sync failed for ${s.games[ix].title}."
-                }
-                refresh_all(mut s)
-                ui_set_toast(mut s, tone, message)
+                let toast = ui_sync_toast(res, title)
+                refresh_game(mut s, ix)
+                s.toast = .Some(toast)
             }
         }
         .SyncAll => {
@@ -551,15 +715,16 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
             }
             refresh_all(mut s)
             if failed == 0u64 && conflicts == 0u64 {
-                ui_set_toast(mut s, .Ok, "Sync complete: ${updated} games updated.")
+                ui_set_toast(mut s, .Ok, "Synced all games: ${updated} updated")
             } else if conflicts > 0u64 {
-                ui_set_toast(mut s, .Warn, "Sync finished with ${conflicts} conflicts. Open Attention to resolve.")
+                ui_set_toast(mut s, .Warn, "Synced all games: ${conflicts} conflicts need attention")
             } else {
-                ui_set_toast(mut s, .Error, "Sync finished: ${updated} ok, ${failed} failed.")
+                ui_set_toast(mut s, .Error, "Synced all games: ${updated} updated, ${failed} failed")
             }
         }
         .Snapshot(ix) => {
             if ix < s.games.len() {
+                let title = s.games[ix].title.clone()
                 let now = utc_timestamp_now()
                 let label = "manual ${now}"
                 let pid = effective_active_profile(s.games[ix])
@@ -577,28 +742,22 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
                             status: "ok"
                             detail: "created ${sid} (${files} files)"
                         })
-                        refresh_all(mut s)
-                        ui_set_toast(mut s, .Ok, "Snapshot ${sid} created.")
+                        refresh_game(mut s, ix)
+                        ui_set_toast(mut s, .Ok, "Snapshot ${sid} created for ${title} (${files} files).")
                     }
-                    .None => ui_set_toast(mut s, .Error, "Could not create a snapshot.")
+                    .None => ui_set_toast(mut s, .Error, "Could not create a snapshot for ${title}.")
                 }
             }
         }
         .Restore(ix, six) => {
             if ix < s.games.len() && six < s.snapshots.len() {
+                let title = s.games[ix].title.clone()
                 let sid = s.snapshots[six].id.clone()
                 let pid = effective_active_profile(s.games[ix])
                 let res = restore_profile_snapshot(s.cfg, s.games[ix], pid, sid, false)
-                let tone: ToastTone = if res.ok { .Ok } else { .Error }
-                let message = if res.message.len() > 0u64 {
-                    res.message.clone()
-                } else if res.ok {
-                    "Snapshot restored."
-                } else {
-                    "Could not restore snapshot."
-                }
-                refresh_all(mut s)
-                ui_set_toast(mut s, tone, message)
+                let toast = ui_restore_toast(res, title)
+                refresh_game(mut s, ix)
+                s.toast = .Some(toast)
             }
         }
         .Onboard(cix) => {
@@ -707,7 +866,7 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
                 match switched {
                     .Some(g) => {
                         let pname = profile_name_for(g, pid)
-                        refresh_all(mut s)
+                        refresh_game(mut s, ix)
                         ui_set_toast(mut s, .Ok, "Switched ${title} to ${pname} profile.")
                     }
                     .None => ui_set_toast(mut s, .Error, "Could not switch profile for ${title}.")
@@ -738,7 +897,7 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
                                 detail: detail.clone()
                             })
                         }
-                        refresh_all(mut s)
+                        refresh_game(mut s, ix)
                         if ok {
                             s.profile_form_open = false
                             s.profile_name = ""
@@ -767,7 +926,7 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
                             status: "ok"
                             detail: detail.clone()
                         })
-                        refresh_all(mut s)
+                        refresh_game(mut s, ix)
                         ui_set_toast(mut s, .Ok, "Removed profile from ${title}.")
                     }
                     .None => ui_set_toast(mut s, .Error, "Could not remove profile from ${title}.")
@@ -778,24 +937,508 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
             let home = home_dir()
             let ready: u64 = 0
             let missed: u64 = 0
+            let fresh: u64 = 0
             for i in 0..s.games.len() {
                 let res = fetch_cover_for_game(s.cfg, home, s.games[i], false)
                 if res.ok {
                     ready += 1
+                    if res.source != "cached" {
+                        fresh += 1
+                    }
                 } else {
                     missed += 1
                 }
             }
             s.covers_dirty = true
-            if s.games.len() == 0u64 {
-                ui_set_toast(mut s, .Warn, "No games in the vault to fetch posters for.")
-            } else if ready > 0u64 {
-                ui_set_toast(mut s, .Ok, "Posters ready for ${ready} games.")
+            let toast = ui_posters_toast(s.games.len(), ready, fresh, missed)
+            s.toast = .Some(toast)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background worker (persistent OS thread fed by channels)
+// ---------------------------------------------------------------------------
+
+/// Which background operation produced a `WorkerDone`.
+@derive(Copy, Eq, Show)
+pub enum WorkerKind {
+    Refresh
+    Scan
+    Sync
+    SyncAll
+    Snapshot
+    Restore
+    FetchPosters
+}
+
+/// Owned inputs for one background job. Never shares mutable `UiState`.
+pub enum WorkerJob {
+    Refresh {
+        cfg: Config
+        snap_slug: str
+        snap_profile: str
+    }
+    Scan {
+        cfg: Config
+        snap_slug: str
+        snap_profile: str
+    }
+    Sync {
+        cfg: Config
+        game: Game
+        slug: str
+        profile_id: str
+        direction: SyncDirection
+        snap_slug: str
+        snap_profile: str
+    }
+    SyncAll {
+        cfg: Config
+        games: Vec<Game>
+        statuses: Vec<GameStatus>
+        snap_slug: str
+        snap_profile: str
+    }
+    Snapshot {
+        cfg: Config
+        game: Game
+        slug: str
+        profile_id: str
+        snap_slug: str
+        snap_profile: str
+    }
+    Restore {
+        cfg: Config
+        game: Game
+        slug: str
+        profile_id: str
+        snapshot_id: str
+        snap_slug: str
+        snap_profile: str
+    }
+    FetchPosters {
+        cfg: Config
+        games: Vec<Game>
+        home: str
+    }
+}
+
+/// Fresh data and status message for one finished background job.
+pub struct WorkerDone {
+    pub kind: WorkerKind
+    pub slug: str = ""
+    pub game: Option<Game> = .None
+    pub status: Option<GameStatus> = .None
+    pub games: Vec<Game> = []
+    pub statuses: Vec<GameStatus> = []
+    pub snapshots: Vec<SnapshotInfo> = []
+    pub snap_slug: str = ""
+    pub snap_profile: str = ""
+    pub activity: Vec<ActivityEvent> = []
+    pub candidates: Vec<DiscoveryCandidate> = []
+    pub drive_mounted: bool = false
+    pub toast: UiToast = UiToast { tone: .Info, message: "" }
+    pub reload_covers: bool = false
+}
+
+fn ui_selected_snap_target(s: UiState) -> (str, str) {
+    if s.selected is .Some(ix) {
+        return ui_snapshot_target(s, ix)
+    }
+    ("", "")
+}
+
+fn ui_worker_loop(job_ch: std.sync.Channel<WorkerJob>, res_ch: std.sync.Channel<WorkerDone>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    loop {
+        let job = job_ch.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let done = ui_run_worker_job(move job)
+        let _ = res_ch.try_send(move done)
+    }
+}
+
+fn ui_worker_refresh_done(kind: WorkerKind, cfg: Config, move snap_slug: str, move snap_profile: str) -> WorkerDone needs { std.sys.Fs } {
+    let games = list_games(cfg)
+    let statuses: Vec<GameStatus> = Vec.with_capacity(games.len())
+    for i in 0..games.len() {
+        statuses.push(inspect_game_profile_status(cfg, games[i], effective_active_profile(games[i])))
+    }
+    let candidates = discover_games(cfg, games.view_of())
+    let activity = load_activity(cfg)
+    let drive_mounted = is_drive_mounted(cfg)
+    let snapshots = ui_snapshots_for_target(cfg, snap_slug, snap_profile)
+    let toast = if kind is .Scan {
+        let unmanaged: u64 = 0
+        for i in 0..candidates.len() {
+            if !candidates[i].already_managed {
+                unmanaged += 1
+            }
+        }
+        UiToast { tone: .Ok, message: "Scan complete: ${games.len()} games, ${unmanaged} new candidates." }
+    } else {
+        UiToast { tone: .Ok, message: "Vault refreshed from disk." }
+    }
+    WorkerDone {
+        kind: kind
+        slug: ""
+        games: games
+        statuses: statuses
+        snapshots: snapshots
+        snap_slug: snap_slug
+        snap_profile: snap_profile
+        activity: activity
+        candidates: candidates
+        drive_mounted: drive_mounted
+        toast: toast
+    }
+}
+
+fn ui_run_worker_job(move job: WorkerJob) -> WorkerDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move job {
+        .Refresh { cfg, snap_slug, snap_profile } => {
+            ui_worker_refresh_done(.Refresh, cfg, move snap_slug, move snap_profile)
+        }
+        .Scan { cfg, snap_slug, snap_profile } => {
+            ui_worker_refresh_done(.Scan, cfg, move snap_slug, move snap_profile)
+        }
+        .Sync { cfg, game, slug, profile_id, direction, snap_slug, snap_profile } => {
+            let title = game.title.clone()
+            let res = execute_profile_sync(cfg, game, profile_id, direction, false)
+            let toast = ui_sync_toast(res, title)
+            let updated = ui_load_game_fallback(cfg, slug, game)
+            let status = inspect_game_profile_status(cfg, updated, profile_id)
+            let snapshots = ui_snapshots_for_target(cfg, snap_slug, snap_profile)
+            let activity = load_activity(cfg)
+            let drive_mounted = is_drive_mounted(cfg)
+            WorkerDone {
+                kind: .Sync
+                slug: slug
+                game: .Some(updated)
+                status: .Some(status)
+                snapshots: snapshots
+                snap_slug: snap_slug
+                snap_profile: snap_profile
+                activity: activity
+                drive_mounted: drive_mounted
+                toast: toast
+            }
+        }
+        .SyncAll { cfg, games, statuses, snap_slug, snap_profile } => {
+            let updated: u64 = 0
+            let conflicts: u64 = 0
+            let failed: u64 = 0
+            for i in 0..games.len() {
+                let kind: GameStatusKind = if i < statuses.len() { statuses[i].kind } else { GameStatusKind.NotConfigured }
+                if kind is .Synced || kind is .Archived {
+                    continue
+                }
+                let pid = effective_active_profile(games[i])
+                let res = execute_profile_sync(cfg, games[i], pid, .Auto, false)
+                if res.ok {
+                    if res.conflicts > 0u64 { conflicts += 1 } else { updated += 1 }
+                } else {
+                    failed += 1
+                    if res.conflicts > 0u64 { conflicts += 1 }
+                }
+            }
+            let toast = if failed == 0u64 && conflicts == 0u64 {
+                UiToast { tone: .Ok, message: "Synced all games: ${updated} updated" }
+            } else if conflicts > 0u64 {
+                UiToast { tone: .Warn, message: "Synced all games: ${conflicts} conflicts need attention" }
             } else {
-                ui_set_toast(mut s, .Warn, "Could not fetch posters (${missed} missed). Check cover URLs or network.")
+                UiToast { tone: .Error, message: "Synced all games: ${updated} updated, ${failed} failed" }
+            }
+            let fresh = ui_worker_refresh_done(.SyncAll, cfg, move snap_slug, move snap_profile)
+            fresh.toast = toast
+            fresh
+        }
+        .Snapshot { cfg, game, slug, profile_id, snap_slug, snap_profile } => {
+            let title = game.title.clone()
+            let now = utc_timestamp_now()
+            let label = "manual ${now}"
+            let made = try { Option.Some(create_profile_snapshot(cfg, game, profile_id, label, false)?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            let toast = match made {
+                .Some(snap) => {
+                    let sid = snap.id.clone()
+                    let files = snap.file_count
+                    append_activity(cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now()
+                        action: "snapshot"
+                        slug: slug.clone()
+                        status: "ok"
+                        detail: "created ${sid} (${files} files)"
+                    })
+                    UiToast { tone: .Ok, message: "Snapshot ${sid} created for ${title} (${files} files)." }
+                }
+                .None => UiToast { tone: .Error, message: "Could not create a snapshot for ${title}." }
+            }
+            let updated = ui_load_game_fallback(cfg, slug, game)
+            let status = inspect_game_profile_status(cfg, updated, profile_id)
+            let snapshots = ui_snapshots_for_target(cfg, snap_slug, snap_profile)
+            let activity = load_activity(cfg)
+            let drive_mounted = is_drive_mounted(cfg)
+            WorkerDone {
+                kind: .Snapshot
+                slug: slug
+                game: .Some(updated)
+                status: .Some(status)
+                snapshots: snapshots
+                snap_slug: snap_slug
+                snap_profile: snap_profile
+                activity: activity
+                drive_mounted: drive_mounted
+                toast: toast
+            }
+        }
+        .Restore { cfg, game, slug, profile_id, snapshot_id, snap_slug, snap_profile } => {
+            let title = game.title.clone()
+            let res = restore_profile_snapshot(cfg, game, profile_id, snapshot_id, false)
+            let toast = ui_restore_toast(res, title)
+            let updated = ui_load_game_fallback(cfg, slug, game)
+            let status = inspect_game_profile_status(cfg, updated, profile_id)
+            let snapshots = ui_snapshots_for_target(cfg, snap_slug, snap_profile)
+            let activity = load_activity(cfg)
+            let drive_mounted = is_drive_mounted(cfg)
+            WorkerDone {
+                kind: .Restore
+                slug: slug
+                game: .Some(updated)
+                status: .Some(status)
+                snapshots: snapshots
+                snap_slug: snap_slug
+                snap_profile: snap_profile
+                activity: activity
+                drive_mounted: drive_mounted
+                toast: toast
+            }
+        }
+        .FetchPosters { cfg, games, home } => {
+            let ready: u64 = 0
+            let missed: u64 = 0
+            let fresh: u64 = 0
+            for i in 0..games.len() {
+                let res = fetch_cover_for_game(cfg, home, games[i], false)
+                if res.ok {
+                    ready += 1
+                    if res.source != "cached" {
+                        fresh += 1
+                    }
+                } else {
+                    missed += 1
+                }
+            }
+            let toast = ui_posters_toast(games.len(), ready, fresh, missed)
+            WorkerDone {
+                kind: .FetchPosters
+                reload_covers: true
+                toast: toast
             }
         }
     }
+}
+
+fn ui_is_worker_effect(effect: UiEffect) -> bool {
+    match effect {
+        .Refresh => true
+        .Scan => true
+        .Sync(_, _) => true
+        .SyncAll => true
+        .Snapshot(_) => true
+        .Restore(_, _) => true
+        .FetchPosters => true
+        _ => false
+    }
+}
+
+fn ui_enqueue_job(mut s: UiState, move job: WorkerJob, label: str, slug: str, job_ch: std.sync.Channel<WorkerJob>) {
+    let sent = match job_ch.try_send(move job) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+    if sent {
+        s.busy = true
+        s.busy_label = label.clone()
+        s.busy_slug = slug.clone()
+    }
+}
+
+/// Runs fast effects on the UI thread and sends slow operations to the worker channel.
+fn ui_run_effect(mut s: UiState, move effect: UiEffect, job_ch: std.sync.Channel<WorkerJob>, home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !ui_is_worker_effect(effect) {
+        perform_effect(mut s, move effect)
+        return
+    }
+    match move effect {
+        .Refresh => {
+            let (snap_slug, snap_profile) = ui_selected_snap_target(s)
+            let job = WorkerJob.Refresh { cfg: s.cfg.clone(), snap_slug: snap_slug, snap_profile: snap_profile }
+            ui_enqueue_job(mut s, move job, "Refreshing library…", "", job_ch)
+        }
+        .Scan => {
+            let (snap_slug, snap_profile) = ui_selected_snap_target(s)
+            let job = WorkerJob.Scan { cfg: s.cfg.clone(), snap_slug: snap_slug, snap_profile: snap_profile }
+            ui_enqueue_job(mut s, move job, "Scanning library…", "", job_ch)
+        }
+        .Sync(ix, dir) => {
+            if ix < s.games.len() {
+                let game = s.games[ix].clone()
+                let title = game.title.clone()
+                let slug = game.slug.clone()
+                let pid = effective_active_profile(game)
+                let (snap_slug, snap_profile) = ui_snapshot_target(s, ix)
+                let label = "Syncing ${title}…"
+                let job = WorkerJob.Sync {
+                    cfg: s.cfg.clone()
+                    game: game
+                    slug: slug.clone()
+                    profile_id: pid
+                    direction: dir
+                    snap_slug: snap_slug
+                    snap_profile: snap_profile
+                }
+                ui_enqueue_job(mut s, move job, label, slug, job_ch)
+            }
+        }
+        .SyncAll => {
+            let (snap_slug, snap_profile) = ui_selected_snap_target(s)
+            let games = s.games.clone()
+            let statuses = s.statuses.clone()
+            let job = WorkerJob.SyncAll {
+                cfg: s.cfg.clone()
+                games: games
+                statuses: statuses
+                snap_slug: snap_slug
+                snap_profile: snap_profile
+            }
+            ui_enqueue_job(mut s, move job, "Syncing all games…", "", job_ch)
+        }
+        .Snapshot(ix) => {
+            if ix < s.games.len() {
+                let game = s.games[ix].clone()
+                let title = game.title.clone()
+                let slug = game.slug.clone()
+                let pid = effective_active_profile(game)
+                let (snap_slug, snap_profile) = ui_snapshot_target(s, ix)
+                let label = "Snapshotting ${title}…"
+                let job = WorkerJob.Snapshot {
+                    cfg: s.cfg.clone()
+                    game: game
+                    slug: slug.clone()
+                    profile_id: pid
+                    snap_slug: snap_slug
+                    snap_profile: snap_profile
+                }
+                ui_enqueue_job(mut s, move job, label, slug, job_ch)
+            }
+        }
+        .Restore(ix, six) => {
+            if ix < s.games.len() && six < s.snapshots.len() {
+                let game = s.games[ix].clone()
+                let title = game.title.clone()
+                let slug = game.slug.clone()
+                let pid = effective_active_profile(game)
+                let snapshot_id = s.snapshots[six].id.clone()
+                let (snap_slug, snap_profile) = ui_snapshot_target(s, ix)
+                let label = "Restoring ${title}…"
+                let job = WorkerJob.Restore {
+                    cfg: s.cfg.clone()
+                    game: game
+                    slug: slug.clone()
+                    profile_id: pid
+                    snapshot_id: snapshot_id
+                    snap_slug: snap_slug
+                    snap_profile: snap_profile
+                }
+                ui_enqueue_job(mut s, move job, label, slug, job_ch)
+            }
+        }
+        .FetchPosters => {
+            let games = s.games.clone()
+            let job = WorkerJob.FetchPosters {
+                cfg: s.cfg.clone()
+                games: games
+                home: home.clone()
+            }
+            ui_enqueue_job(mut s, move job, "Fetching posters…", "", job_ch)
+        }
+        _ => {}
+    }
+}
+
+fn ui_apply_worker_snapshots(mut s: UiState, snap_slug: str, snap_profile: str, move snapshots: Vec<SnapshotInfo>) {
+    if snap_slug.len() == 0u64 {
+        return
+    }
+    let matches = if s.selected is .Some(ix) && ix < s.games.len() {
+        s.games[ix].slug == snap_slug && effective_active_profile(s.games[ix]) == snap_profile
+    } else {
+        false
+    }
+    if matches {
+        s.snapshots = move snapshots
+    }
+}
+
+fn ui_apply_worker_done(mut s: UiState, move done: WorkerDone) {
+    let kind = done.kind
+    if kind is .Refresh || kind is .Scan || kind is .SyncAll {
+        s.games = move done.games
+        s.statuses = move done.statuses
+        s.activity = move done.activity
+        s.drive_mounted = done.drive_mounted
+        s.candidates = move done.candidates
+        if s.selected is .Some(ix) && ix >= s.games.len() {
+            s.selected = .None
+            s.snapshots.clear()
+        }
+        ui_apply_worker_snapshots(mut s, done.snap_slug, done.snap_profile, move done.snapshots)
+    } else if kind is .FetchPosters {
+        if done.reload_covers {
+            s.covers_dirty = true
+        }
+    } else {
+        let found = ui_game_index_for_slug(s, done.slug)
+        if found is .Some(ix) {
+            let maybe_game = move done.game
+            match maybe_game {
+                .Some(g) => { s.games[ix] = move g }
+                .None => {}
+            }
+            let maybe_status = move done.status
+            match maybe_status {
+                .Some(st) => {
+                    if ix < s.statuses.len() {
+                        s.statuses[ix] = st
+                    } else if ix == s.statuses.len() {
+                        s.statuses.push(st)
+                    }
+                }
+                .None => {}
+            }
+        }
+        s.activity = move done.activity
+        s.drive_mounted = done.drive_mounted
+        ui_apply_worker_snapshots(mut s, done.snap_slug, done.snap_profile, move done.snapshots)
+    }
+    s.busy = false
+    s.busy_label = ""
+    s.busy_slug = ""
+    s.toast = .Some(done.toast)
+}
+
+fn ui_drain_worker_done(mut s: UiState, res_ch: std.sync.Channel<WorkerDone>) -> bool {
+    let applied = false
+    loop {
+        let rec = res_ch.try_recv()
+        let .Ok(done) = move rec else { break }
+        ui_apply_worker_done(mut s, move done)
+        applied = true
+    }
+    applied
 }
 
 /// Opens a path or folder with the desktop's `xdg-open`.
@@ -1200,12 +1843,35 @@ fn ui_draw_sidebar(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                         v.text("drive_state", if s.drive_mounted { "Mounted" } else { "Not mounted" }, ds)
                     })
                     let refresh_st = ui_btn_sm_secondary(mut v)
-                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                    v.button_styled("refresh", refresh_label(s, "Refresh"), refresh_st, UiMsg.Refresh)
                 })
             })
         })
         let edge_st = v.style(ui.Style { bg: .Some(p.border) })
         v.rect("side_edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge_st })
+    })
+}
+
+fn ui_draw_busy(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let wrap_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 14.0, right: CONTENT_PAD, bottom: 0.0 } })
+    let bg = ui.Color.over_srgb(p.surface, p.accent, 0.20)
+    let border = ui.Color.over_srgb(p.surface, p.accent, 0.52)
+    let message = if s.busy_label.len() > 0u64 { s.busy_label } else { "Working in background…" }
+    v.col("busy_wrap", ui.Box { w: .Fill, h: .Hug, style: wrap_pad }, |mut v| {
+        let row_st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w: 1.0
+            border: .Some(border)
+            radius: 10.0
+            pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0 }
+        })
+        v.row("busy_banner", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+            let stripe_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0, corners: .Capsule })
+            v.rect("busy_stripe", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: stripe_st })
+            let msg_st = ui_tstyle(mut v, 12.5, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("busy_text", message, .Fill, .Hug, msg_st)
+            ui_pill(mut v, "busy_badge", "Working in background", ui.Color.over_srgb(bg, p.accent, 0.28), p.accent_hover)
+        })
     })
 }
 
@@ -1288,11 +1954,11 @@ fn ui_draw_library(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     ui_pill(mut v, "poster_count", poster_count_label(s), ui.Color.over_srgb(p.surface, p.modified, 0.18), p.modified)
                     let fetch_st = ui_btn_secondary(mut v)
-                    v.button_styled("fetch_posters", "Fetch Posters", fetch_st, UiMsg.FetchPosters)
+                    v.button_styled("fetch_posters", fetch_posters_label(s), fetch_st, UiMsg.FetchPosters)
                     let scan_st = ui_btn_secondary(mut v)
-                    v.button_styled("scan", "Scan", scan_st, UiMsg.Scan)
+                    v.button_styled("scan", scan_label(s), scan_st, UiMsg.Scan)
                     let sync_st = ui_btn_primary(mut v)
-                    v.button_styled("sync_all", "Sync All", sync_st, UiMsg.SyncAll)
+                    v.button_styled("sync_all", sync_all_label(s), sync_st, UiMsg.SyncAll)
                 })
             })
             let search_spec = ui_field_spec_fill(mut v)
@@ -1467,7 +2133,7 @@ fn ui_draw_attention(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 ui_heading(mut v, "Attention", subtitle)
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     let sync_st = ui_btn_primary(mut v)
-                    v.button_styled("sync_all", "Sync All", sync_st, UiMsg.SyncAll)
+                    v.button_styled("sync_all", sync_all_label(s), sync_st, UiMsg.SyncAll)
                 })
             })
         })
@@ -1641,13 +2307,13 @@ fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) 
             // Primary actions
             v.row("detail_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 let sync_st = ui_btn_primary(mut v)
-                v.button_styled("sync_now", "Sync Now", sync_st, UiMsg.SyncGame(game_idx, .Auto))
+                v.button_styled("sync_now", sync_now_label(s), sync_st, UiMsg.SyncGame(game_idx, .Auto))
                 let push_st = ui_btn_secondary(mut v)
                 v.button_styled("push", "Push", push_st, UiMsg.SyncGame(game_idx, .Push))
                 let pull_st = ui_btn_secondary(mut v)
                 v.button_styled("pull", "Pull", pull_st, UiMsg.SyncGame(game_idx, .Pull))
                 let snap_st = ui_btn_secondary(mut v)
-                v.button_styled("snapshot", "Snapshot", snap_st, UiMsg.SnapshotGame(game_idx))
+                v.button_styled("snapshot", snapshot_label(s), snap_st, UiMsg.SnapshotGame(game_idx))
                 let live_st = ui_btn_ghost(mut v)
                 v.button_styled("open_live", "Open Live", live_st, UiMsg.OpenLive(game_idx))
                 let drive_st = ui_btn_ghost(mut v)
@@ -1851,7 +2517,7 @@ fn ui_snapshots_card(s: UiState, game_idx: u64, active_name: str, p: Palette, mu
                         v.text_box("meta", meta, .Fill, .Hug, meta_st)
                     })
                     let restore_st = ui_btn_sm_secondary(mut v)
-                    v.button_styled("restore", "Restore", restore_st, UiMsg.RestoreSnapshot(game_idx, i))
+                    v.button_styled("restore", restore_label(s), restore_st, UiMsg.RestoreSnapshot(game_idx, i))
                 })
             }
         }
@@ -1969,7 +2635,7 @@ fn ui_draw_discover(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 ui_heading(mut v, "Discover", "${cand.len()} unmanaged games found in Heroic, Steam, and /storage/games")
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     let scan_st = ui_btn_secondary(mut v)
-                    v.button_styled("scan", "Scan", scan_st, UiMsg.Scan)
+                    v.button_styled("scan", scan_label(s), scan_st, UiMsg.Scan)
                 })
             })
         })
@@ -2089,7 +2755,7 @@ fn ui_draw_archives(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 ui_heading(mut v, "Archives", "${total} migrated archives · ${format_bytes(bytes)}")
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     let refresh_st = ui_btn_secondary(mut v)
-                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                    v.button_styled("refresh", refresh_label(s, "Refresh"), refresh_st, UiMsg.Refresh)
                 })
             })
         })
@@ -2171,7 +2837,7 @@ fn ui_draw_activity(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 ui_heading(mut v, "Activity", "${n} recorded events · newest first")
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     let refresh_st = ui_btn_secondary(mut v)
-                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                    v.button_styled("refresh", refresh_label(s, "Refresh"), refresh_st, UiMsg.Refresh)
                 })
             })
         })
@@ -2274,9 +2940,9 @@ fn ui_draw_settings(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                     ui_pill(mut v, "poster_count", poster_count_label(s), ui.Color.over_srgb(p.surface, p.modified, 0.18), p.modified)
                     let fetch_st = ui_btn_secondary(mut v)
-                    v.button_styled("fetch_posters", "Fetch Posters", fetch_st, UiMsg.FetchPosters)
+                    v.button_styled("fetch_posters", fetch_posters_label(s), fetch_st, UiMsg.FetchPosters)
                     let refresh_st = ui_btn_secondary(mut v)
-                    v.button_styled("refresh", "Refresh Library", refresh_st, UiMsg.Refresh)
+                    v.button_styled("refresh", refresh_label(s, "Refresh Library"), refresh_st, UiMsg.Refresh)
                 })
             })
         })
@@ -2301,7 +2967,7 @@ fn ui_draw_settings(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
                     let rebuild_st = ui_btn_primary(mut v)
                     v.button_styled("rebuild", "Rebuild Registry", rebuild_st, UiMsg.RebuildRegistry)
                     let refresh_st = ui_btn_secondary(mut v)
-                    v.button_styled("refresh_library", "Refresh Library", refresh_st, UiMsg.Refresh)
+                    v.button_styled("refresh_library", refresh_label(s, "Refresh Library"), refresh_st, UiMsg.Refresh)
                     let drive_st = ui_btn_secondary(mut v)
                     v.button_styled("open_drive_root", "Open Drive Root", drive_st, UiMsg.OpenDriveRoot)
                 })
@@ -2513,6 +3179,9 @@ pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
     v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }, |mut v| {
         ui_draw_sidebar(s, p, mut v)
         v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            if s.busy {
+                ui_draw_busy(s, p, mut v)
+            }
             if s.toast is .Some(_) {
                 ui_draw_toast(s, p, mut v)
             }
@@ -2573,8 +3242,9 @@ fn ui_upload_covers(mut s: UiState, mut r: ui.app.Runner<ui.app.Main, UiMsg>) ne
 /// Opens the Bonfire native dark desktop window (1280 x 800) and runs until closed.
 /// Supports optional `--game <slug>` and `--tab <library|attention|discover|archives|activity|settings>`.
 /// Returns `0` on clean exit, `2` if the window could not be opened.
-pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
-    let cfg = load_config(home_dir())
+pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks } {
+    let home = home_dir()
+    let cfg = load_config(home)
     let st = ui_new_state(cfg)
     refresh_all(mut st)
     let args = std.os.args()
@@ -2612,62 +3282,93 @@ pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
-
-    while !r.should_exit() {
-        clean = false
-        r.sh.clear()
-        r.sh.window(ui.app.MAIN, "Bonfire", 1280.0, 800.0)
-        r.reconcile_windows()
-        if !opened {
-            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
-            opened = true
+    let code: u8 = 0
+    let job_ch: std.sync.Channel<WorkerJob> = std.sync.Channel.new(0)
+    let res_ch: std.sync.Channel<WorkerDone> = std.sync.Channel.new(0)
+    scope {
+        let worker = fork {
+            ui_worker_loop(job_ch, res_ch)
         }
-        let pump = r.begin_pre_shell()
-        loop {
-            match move pump {
-                .Done => {
-                    if r.is_post_route() { break }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
-                    let qp = r.maybe_queue_quit()
-                    if !(qp is .Done) {
-                        pump = move qp
-                        continue
-                    }
-                    r.reconcile_wakes()
-                    r.begin_post_route()
-                    pump = r.poll_and_begin_route()
+        let exit_code: u8 = 0
+        let finished = false
+        while !r.should_exit() && !finished {
+            if ui_drain_worker_done(mut s, res_ch) {
+                r.invalidate_all()
+            }
+            r.set_idle_wait_ms(if s.busy { 32u64 } else { 250u64 })
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "Bonfire", 1280.0, 800.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    clean = true
+                    exit_code = 2u8
+                    finished = true
+                    break
                 }
-                .Draw { slot } => {
-                    if s.covers_dirty {
-                        ui_upload_covers(mut s, mut r)
-                        s.covers_dirty = false
+                opened = true
+            }
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() {
+                            clean = true
+                            exit_code = 0u8
+                            finished = true
+                            break
+                        }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
                     }
-                    let leased = r.take_slot(slot)
-                    if move leased is .Some(lw) {
-                        defer r.restore_slot(slot, move lw)
-                        draw_app(s, mut lw.session.scene.draft)
+                    .Draw { slot } => {
+                        if s.covers_dirty {
+                            ui_upload_covers(mut s, mut r)
+                            s.covers_dirty = false
+                        }
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw_app(s, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                        if !shot_taken && shot_path is .Some(out_path) {
+                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                let _ = sh.screenshot(out_path)
+                            })
+                            shot_taken = true
+                            r.request_quit()
+                        }
                     }
-                    pump = r.after_draw()
-                    if !shot_taken && shot_path is .Some(out_path) {
-                        let _ = r.with_window(ui.app.MAIN, |mut sh| {
-                            let _ = sh.screenshot(out_path)
-                        })
-                        shot_taken = true
-                        r.request_quit()
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        let effect = navigate(mut s, move msg)
+                        ui_run_effect(mut s, move effect, job_ch, home)
+                        r.set_idle_wait_ms(if s.busy { 32u64 } else { 250u64 })
+                        pump = r.end_on_any(slot, move sink)
                     }
-                }
-                .On { slot, msg } => {
-                    let sink = r.begin_on_any(slot)
-                    let effect = navigate(mut s, move msg)
-                    perform_effect(mut s, move effect)
-                    pump = r.end_on_any(slot, move sink)
-                }
-                .ShellChange { .. } => {
-                    pump = .Done
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
                 }
             }
+            if !finished {
+                clean = true
+            }
         }
-        clean = true
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+        code = exit_code
     }
-    0u8
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move res_ch)
+    code
 }

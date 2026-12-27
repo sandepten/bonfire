@@ -44,10 +44,24 @@ priv fn sv_sort_records(mut records: Vec<FileRecord>) {
     }
 }
 
-pub fn scan_dir(root: str, ignore_globs: [str]) -> Vec<FileRecord> needs { std.sys.Fs } {
+priv fn sv_cached_hash_for(cache: Map<str, u64>, cached: [FileRecord], rel_path: str, size_bytes: u64, mtime_sec: i64) -> Option<str> {
+    if (cache.lookup(rel_path.clone()) is .Some(ix)) {
+        let r = cached[ix]
+        if (r.size_bytes == size_bytes && r.mtime_sec == mtime_sec) {
+            return .Some(r.content_hash.clone())
+        }
+    }
+    .None
+}
+
+pub fn scan_dir_cached(root: str, ignore_globs: [str], cached: [FileRecord]) -> Vec<FileRecord> needs { std.sys.Fs } {
     let out: Vec<FileRecord> = []
     if (!(std.sys.Fs.exists(root) catch { _ => false })) {
         return out
+    }
+    let cache: Map<str, u64> = Map.new()
+    for i in 0..cached.len() {
+        cache.insert(cached[i].rel_path.clone(), i)
     }
     let stack: Vec<(str, str)> = []
     stack.push(("", root.clone()))
@@ -64,10 +78,16 @@ pub fn scan_dir(root: str, ignore_globs: [str]) -> Vec<FileRecord> needs { std.s
             if (e.kind is std.sys.FileKind.Dir) {
                 stack.push((child_rel, child_abs))
             } else if (e.kind is std.sys.FileKind.File) {
-                let data = std.sys.Fs.read(child_abs) catch { _ => continue }
                 let st = std.sys.Fs.stat(child_abs) catch { _ => continue }
-                let hash = content_hash_bytes(data.view_of())
                 let mtime = std.i64.div_floor(st.modified.ns, 1000000000)
+                let hash_opt = sv_cached_hash_for(cache, cached, child_rel, st.len, mtime)
+                let hash = match hash_opt {
+                    .Some(h) => h,
+                    .None => {
+                        let data = std.sys.Fs.read(child_abs) catch { _ => continue }
+                        content_hash_bytes(data.view_of())
+                    }
+                }
                 out.push(FileRecord {
                     rel_path: child_rel,
                     size_bytes: st.len,
@@ -79,6 +99,10 @@ pub fn scan_dir(root: str, ignore_globs: [str]) -> Vec<FileRecord> needs { std.s
     }
     sv_sort_records(mut out)
     out
+}
+
+pub fn scan_dir(root: str, ignore_globs: [str]) -> Vec<FileRecord> needs { std.sys.Fs } {
+    scan_dir_cached(root, ignore_globs, [])
 }
 
 priv fn sv_find_record(records: [FileRecord], path: str) -> Option<FileRecord> {
@@ -342,8 +366,51 @@ priv fn sv_local_records(cfg: Config, game: Game) -> Vec<FileRecord> needs { std
     out
 }
 
+priv fn sv_cached_for_subpath(cached: [FileRecord], subpath: str) -> Vec<FileRecord> {
+    let out: Vec<FileRecord> = []
+    let prefix = "${subpath}/"
+    for r in cached {
+        if (r.rel_path.starts_with(prefix)) {
+            out.push(FileRecord {
+                rel_path: r.rel_path[prefix.len()..].clone(),
+                size_bytes: r.size_bytes,
+                mtime_sec: r.mtime_sec,
+                content_hash: r.content_hash.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn sv_local_records_cached(cfg: Config, game: Game, cached: [FileRecord]) -> Vec<FileRecord> needs { std.sys.Fs } {
+    let out: Vec<FileRecord> = []
+    for spec in game.live_paths {
+        let recs = if (spec.subpath.len() > 0) {
+            let shifted = sv_cached_for_subpath(cached, spec.subpath)
+            scan_dir_cached(spec.path, cfg.ignore_globs.view_of(), shifted.view_of())
+        } else {
+            scan_dir_cached(spec.path, cfg.ignore_globs.view_of(), cached)
+        }
+        for rec in recs {
+            let target_rel = if (spec.subpath.len() > 0) { "${spec.subpath}/${rec.rel_path}" } else { rec.rel_path.clone() }
+            out.push(FileRecord {
+                rel_path: target_rel,
+                size_bytes: rec.size_bytes,
+                mtime_sec: rec.mtime_sec,
+                content_hash: rec.content_hash.clone(),
+            })
+        }
+    }
+    sv_sort_records(mut out)
+    out
+}
+
 priv fn sv_remote_records(cfg: Config, slug: str, profile_id: str) -> Vec<FileRecord> needs { std.sys.Fs } {
     scan_dir(profile_latest_dir(cfg, slug, profile_id), cfg.ignore_globs.view_of())
+}
+
+priv fn sv_remote_records_cached(cfg: Config, slug: str, profile_id: str, cached: [FileRecord]) -> Vec<FileRecord> needs { std.sys.Fs } {
+    scan_dir_cached(profile_latest_dir(cfg, slug, profile_id), cfg.ignore_globs.view_of(), cached)
 }
 
 priv fn sv_state_files(cfg: Config, slug: str, profile_id: str) -> Vec<FileRecord> needs { std.sys.Fs } {
@@ -433,9 +500,13 @@ pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sy
 pub fn inspect_game_profile_status(cfg: Config, game: Game, profile_id: str) -> GameStatus needs { std.sys.Fs } {
     let pid = effective_profile_id(profile_id)
     let pg = game_for_profile(game, pid)
-    let local = sv_local_records(cfg, pg)
-    let remote = sv_remote_records(cfg, game.slug, pid)
-    let baseline = sv_state_files(cfg, game.slug, pid)
+    let cached_state = load_state_for_profile(cfg, game.slug, pid)
+    let baseline: Vec<FileRecord> = match cached_state {
+        .Some(st) => st.files,
+        .None => [],
+    }
+    let local = sv_local_records_cached(cfg, pg, baseline.view_of())
+    let remote = sv_remote_records_cached(cfg, game.slug, pid, baseline.view_of())
     let plan = plan_sync(game.slug, local.view_of(), remote.view_of(), baseline.view_of(), .Auto)
     let local_bytes: u64 = 0
     for r in local {

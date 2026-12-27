@@ -365,7 +365,7 @@ test "clicking a poster card opens detail, Back returns, chips filter, toast dis
 
 test "run_ui wires into a main-like Host and WindowHost provider" {
     if false {
-        provide { std.sys.Host, ui.WindowHost } {
+        provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks } {
             let _ = run_ui()
         }
     }
@@ -720,5 +720,360 @@ test "library card covers preserve 480x222 aspect ratio across small, default, w
             let diff = if ratio > target_ratio { ratio - target_ratio } else { target_ratio - ratio }
             assert diff < 0.08
         }
+    }
+}
+
+test "refresh_game reloads only the target game and updates its status, snapshots, and activity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bf-ui-refresh-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let cfg = default_config(home)
+        let live_a = "${home}/Games/alpha"
+        let live_b = "${home}/Games/beta"
+        std.sys.Fs.make_dir_all(live_a)?
+        std.sys.Fs.make_dir_all(live_b)?
+        std.sys.write_text("${live_a}/save.dat", "alpha-one")?
+        std.sys.write_text("${live_b}/save.dat", "beta-one")?
+        let ga = Game {
+            slug: "alpha"
+            title: "Alpha"
+            platform: .LinuxNative
+            mode: .CopySync
+            live_paths: [LivePathSpec { path: live_a.clone(), label: "saves", subpath: "" }]
+            tags: []
+            archives: []
+        }
+        let gb = Game {
+            slug: "beta"
+            title: "Beta"
+            platform: .LinuxNative
+            mode: .CopySync
+            live_paths: [LivePathSpec { path: live_b.clone(), label: "saves", subpath: "" }]
+            tags: []
+            archives: []
+        }
+        save_game(cfg, ga)?
+        save_game(cfg, gb)?
+        let s = ui_new_state(cfg)
+        refresh_all(mut s)
+        assert s.games.len() == 2u64
+        let alpha_ix = match ui_game_index_for_slug(s, "alpha") {
+            .Some(ix) => ix
+            .None => { assert false; return }
+        }
+        let beta_ix = match ui_game_index_for_slug(s, "beta") {
+            .Some(ix) => ix
+            .None => { assert false; return }
+        }
+
+        // Change both manifests on disk: only the target game should reload.
+        let ga_disk = load_game(cfg, "alpha")?
+        ga_disk.title = "Alpha Reloaded"
+        save_game(cfg, ga_disk)?
+        let gb_disk = load_game(cfg, "beta")?
+        gb_disk.title = "Beta Stale"
+        save_game(cfg, gb_disk)?
+
+        let snap = create_profile_snapshot(cfg, s.games[alpha_ix], "default", "manual test", false)?
+        assert snap.file_count == 1u64
+        append_activity(cfg, ActivityEvent {
+            timestamp: "2026-12-27T10-00-00Z"
+            action: "sync"
+            slug: "alpha"
+            status: "ok"
+            detail: "test event"
+        })
+        std.sys.Fs.make_dir_all("${home}/drive/Backups")?
+        s.selected = .Some(alpha_ix)
+        s.drive_mounted = false
+        s.snapshots.clear()
+
+        refresh_game(mut s, alpha_ix)
+        assert s.games[alpha_ix].title == "Alpha Reloaded"
+        assert s.games[beta_ix].title == "Beta"
+        assert s.statuses[alpha_ix].local_files == 1u64
+        assert s.statuses[alpha_ix].title == "Alpha Reloaded"
+        assert s.snapshots.len() == 1u64
+        assert s.snapshots[0u64].label == "manual test"
+        assert s.activity.len() == 1u64
+        assert s.activity[0u64].slug == "alpha"
+        assert s.drive_mounted
+
+        // With a different selection, snapshots stay untouched even when disk gains another one.
+        let _snap2 = create_profile_snapshot(cfg, s.games[alpha_ix], "default", "second test", false)?
+        s.selected = .None
+        refresh_game(mut s, alpha_ix)
+        assert s.snapshots.len() == 1u64
+        s.selected = .Some(alpha_ix)
+        refresh_game(mut s, alpha_ix)
+        assert s.snapshots.len() == 2u64
+    }
+}
+
+test "busy state renders the live progress banner and busy button labels" {
+    assert fetch_posters_label(demo_state()) == "Fetch Posters"
+    assert scan_label(demo_state()) == "Scan"
+    assert sync_all_label(demo_state()) == "Sync All"
+    assert sync_now_label(demo_state()) == "Sync Now"
+    assert snapshot_label(demo_state()) == "Snapshot"
+    assert restore_label(demo_state()) == "Restore"
+
+    // Detail view while syncing: Sync Now shows Syncing… and the banner renders at the top.
+    let d = demo_detail_state()
+    d.busy = true
+    d.busy_label = "Syncing Hades…"
+    d.busy_slug = "hades"
+    assert sync_now_label(d) == "Syncing…"
+    assert sync_all_label(d) == "Syncing…"
+    assert snapshot_label(d) == "Snapshot"
+    assert restore_label(d) == "Restore"
+    let dsh = ui.Window.headless(.Dark)
+    let dw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(d, mut dsh, ui.OutlineText {}, draw_app)
+    let base = ui.key("root").child("main")
+    assert dw.slab.v.decl.find(base.child("busy_wrap")) is .Some(_)
+    let banner = base.child("busy_wrap").child("busy_banner")
+    assert dw.slab.v.decl.find(banner) is .Some(_)
+    assert dw.slab.v.decl.find(banner.child("busy_stripe")) is .Some(_)
+    assert dw.slab.v.decl.find(banner.child("busy_text")) is .Some(_)
+    assert dw.slab.v.decl.find(banner.child("busy_badge")) is .Some(_)
+    assert dw.slab.v.decl.find(banner.child("busy_badge").child("t")) is .Some(_)
+    assert dw.a11y_count() > 10u64
+    let detail = base.child("content").child("detail_view").child("detail_scroll")
+    assert dw.slab.v.decl.find(detail.child("detail_actions").child("sync_now")) is .Some(_)
+    assert dw.slab.v.decl.find(detail.child("detail_actions").child("snapshot")) is .Some(_)
+
+    // Snapshotting and restoring labels on detail controls.
+    let sn = demo_detail_state()
+    sn.busy = true
+    sn.busy_label = "Snapshotting Hades…"
+    sn.busy_slug = "hades"
+    assert snapshot_label(sn) == "Snapshotting…"
+    assert sync_now_label(sn) == "Sync Now"
+    let snsh = ui.Window.headless(.Dark)
+    let snw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    snw.prefer(.Instant)
+    let _ = snw.step_with(sn, mut snsh, ui.OutlineText {}, draw_app)
+    assert snw.slab.v.decl.find(base.child("busy_wrap")) is .Some(_)
+    assert snw.slab.v.decl.find(detail.child("detail_cols").child("saves_col").child("snapshots_card").index(0u64).child("restore")) is .Some(_)
+    sn.busy_label = "Restoring Hades…"
+    assert restore_label(sn) == "Restoring…"
+
+    // Library while syncing all games.
+    let l = demo_state()
+    l.busy = true
+    l.busy_label = "Syncing all games…"
+    assert sync_all_label(l) == "Syncing…"
+    let lsh = ui.Window.headless(.Dark)
+    let lw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    lw.prefer(.Instant)
+    let _ = lw.step_with(l, mut lsh, ui.OutlineText {}, draw_app)
+    assert lw.slab.v.decl.find(base.child("busy_wrap").child("busy_banner")) is .Some(_)
+    let actions = base.child("content").child("library_view").child("header_wrap").child("top").child("actions")
+    assert lw.slab.v.decl.find(actions.child("sync_all")) is .Some(_)
+    assert lw.slab.v.decl.find(actions.child("scan")) is .Some(_)
+    assert lw.slab.v.decl.find(actions.child("fetch_posters")) is .Some(_)
+
+    // Fetching posters.
+    let f = demo_state()
+    f.busy = true
+    f.busy_label = "Fetching posters…"
+    assert fetch_posters_label(f) == "Fetching…"
+    let fsh = ui.Window.headless(.Dark)
+    let fw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    fw.prefer(.Instant)
+    let _ = fw.step_with(f, mut fsh, ui.OutlineText {}, draw_app)
+    assert fw.slab.v.decl.find(base.child("busy_wrap").child("busy_banner")) is .Some(_)
+    assert fw.slab.v.decl.find(actions.child("fetch_posters")) is .Some(_)
+
+    // Scanning on Discover.
+    let sc = demo_state_for(.Discover)
+    sc.busy = true
+    sc.busy_label = "Scanning library…"
+    assert scan_label(sc) == "Scanning…"
+    let scsh = ui.Window.headless(.Dark)
+    let scw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    scw.prefer(.Instant)
+    let _ = scw.step_with(sc, mut scsh, ui.OutlineText {}, draw_app)
+    assert scw.slab.v.decl.find(base.child("busy_wrap").child("busy_banner")) is .Some(_)
+    let discover = base.child("content").child("discover_view").child("header_wrap").child("top").child("actions")
+    assert scw.slab.v.decl.find(discover.child("scan")) is .Some(_)
+}
+
+test "busy state blocks duplicate mutations while navigation stays instant" {
+    let s = demo_state()
+    s.busy = true
+    s.busy_label = "Syncing Hades…"
+    s.busy_slug = "hades"
+    s.toast = .None
+
+    assert navigate(mut s, UiMsg.SyncGame(1u64, .Push)) is UiEffect.None
+    match s.toast {
+        .Some(t) => {
+            assert t.tone is .Info
+            assert t.message.contains("Syncing Hades")
+        }
+        .None => assert false
+    }
+    assert navigate(mut s, UiMsg.SyncAll) is UiEffect.None
+    assert navigate(mut s, UiMsg.SnapshotGame(0u64)) is UiEffect.None
+    assert navigate(mut s, UiMsg.RestoreSnapshot(0u64, 0u64)) is UiEffect.None
+    assert navigate(mut s, UiMsg.FetchPosters) is UiEffect.None
+    assert navigate(mut s, UiMsg.Scan) is UiEffect.None
+    assert navigate(mut s, UiMsg.Refresh) is UiEffect.None
+    assert s.busy
+
+    // Navigation inputs stay unlocked while a background job runs.
+    assert navigate(mut s, UiMsg.Tab(.Attention)) is UiEffect.None
+    assert s.tab is .Attention
+    assert navigate(mut s, UiMsg.Filter(.Conflict)) is UiEffect.None
+    assert s.filter is .Conflict
+    let open_eff = navigate(mut s, UiMsg.OpenGame(0u64))
+    match open_eff {
+        .LoadSnapshots(ix) => assert ix == 0u64
+        _ => assert false
+    }
+    assert s.selected is .Some(0u64)
+    assert navigate(mut s, UiMsg.CloseDetail) is UiEffect.None
+    assert s.selected is .None
+    assert navigate(mut s, UiMsg.SearchChanged("witcher")) is UiEffect.None
+    assert s.search == "witcher"
+    navigate(mut s, UiMsg.DismissToast)
+    assert s.toast is .None
+}
+
+test "worker done applies fresh data, clears busy, and sets toast atomically" {
+    let s = demo_detail_state()
+    s.busy = true
+    s.busy_label = "Syncing Hades…"
+    s.busy_slug = "hades"
+    s.drive_mounted = false
+    let updated_game = s.games[0u64].clone()
+    updated_game.title = "Hades Reloaded"
+    let updated_status = s.statuses[0u64].clone()
+    updated_status.kind = .Synced
+    updated_status.title = "Hades Reloaded"
+    let done = WorkerDone {
+        kind: .Sync
+        slug: "hades"
+        game: .Some(updated_game)
+        status: .Some(updated_status)
+        snapshots: [SnapshotInfo {
+            id: "snap-test"
+            path: "/tmp/snap-test"
+            label: "atomic"
+            file_count: 3
+            total_bytes: 1024
+            created_at: "2026-12-27T10-00-00Z"
+        }]
+        snap_slug: "hades"
+        snap_profile: "default"
+        activity: [ActivityEvent { timestamp: "2026-12-27T10-00-00Z", action: "sync", slug: "hades", status: "ok", detail: "pushed 2, pulled 0" }]
+        drive_mounted: true
+        toast: UiToast { tone: .Ok, message: "Synced Hades (pushed 2, pulled 0)" }
+    }
+    ui_apply_worker_done(mut s, done)
+    assert !s.busy
+    assert s.busy_label == ""
+    assert s.busy_slug == ""
+    assert s.games[0u64].title == "Hades Reloaded"
+    assert s.statuses[0u64].kind is .Synced
+    assert s.snapshots.len() == 1u64
+    assert s.snapshots[0u64].label == "atomic"
+    assert s.activity.len() == 1u64
+    assert s.drive_mounted
+    match s.toast {
+        .Some(t) => {
+            assert t.tone is .Ok
+            assert t.message == "Synced Hades (pushed 2, pulled 0)"
+        }
+        .None => assert false
+    }
+
+    // FetchPosters flags covers dirty and clears busy.
+    let f = demo_state()
+    f.busy = true
+    f.busy_label = "Fetching posters…"
+    f.covers_dirty = false
+    ui_apply_worker_done(mut f, WorkerDone {
+        kind: .FetchPosters
+        reload_covers: true
+        toast: UiToast { tone: .Ok, message: "Fetched 2 new posters (4 total cached)" }
+    })
+    assert f.covers_dirty
+    assert !f.busy
+    assert f.busy_label == ""
+
+    // Clearer toast copy includes the game title and concrete counts.
+    let sync_toast = ui_sync_toast(SyncResult {
+        slug: "resonance"
+        ok: true
+        message: "pushed 6, pulled 0"
+        pushed: 6
+        pulled: 0
+        conflicts: 0
+        snapshot_id: ""
+        dry_run: false
+    }, "Resonance A Plague Tale Legacy")
+    assert sync_toast.tone is .Ok
+    assert sync_toast.message == "Synced Resonance A Plague Tale Legacy (pushed 6, pulled 0)"
+    let posters_toast = ui_posters_toast(4u64, 4u64, 2u64, 0u64)
+    assert posters_toast.tone is .Ok
+    assert posters_toast.message == "Fetched 2 new posters (4 total cached)"
+}
+
+test "background worker thread refreshes the vault through channels" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bf-ui-worker-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let cfg = default_config(home)
+        let live = "${home}/Games/alpha"
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.write_text("${live}/save.dat", "alpha-one")?
+        let ga = Game {
+            slug: "alpha"
+            title: "Alpha"
+            platform: .LinuxNative
+            mode: .CopySync
+            live_paths: [LivePathSpec { path: live.clone(), label: "saves", subpath: "" }]
+            tags: []
+            archives: []
+        }
+        save_game(cfg, ga)?
+
+        let job_ch: std.sync.Channel<WorkerJob> = std.sync.Channel.new(0)
+        let res_ch: std.sync.Channel<WorkerDone> = std.sync.Channel.new(0)
+        scope {
+            let worker = fork {
+                ui_worker_loop(job_ch, res_ch)
+            }
+            let job = WorkerJob.Refresh {
+                cfg: cfg.clone()
+                snap_slug: ""
+                snap_profile: ""
+            }
+            let _ = job_ch.try_send(move job)
+            let maybe_done = try { Option.Some(res_ch.recv()?) } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            if maybe_done is .Some(done) {
+                assert done.kind is .Refresh
+                assert done.games.len() == 1u64
+                assert done.games[0u64].title == "Alpha"
+                assert done.statuses.len() == 1u64
+                assert done.statuses[0u64].local_files == 1u64
+                assert done.toast.tone is .Ok
+                assert done.toast.message.contains("Vault refreshed")
+            } else {
+                assert false
+            }
+            std.sync.Channel.close(job_ch)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move job_ch)
+        std.sync.Channel.release(move res_ch)
     }
 }
