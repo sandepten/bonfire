@@ -1315,14 +1315,40 @@ fn ui_draw_library(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
             } else {
                 let vw = v.width()
                 let content_w = if vw > SIDEBAR_W { vw - SIDEBAR_W } else { 1050.0 }
-                let inner_w = content_w - CONTENT_PAD * 2.0
-                let card_w = (inner_w - CARD_GAP * 2.0) / 3.0
-                let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
-                v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
-                    for i in 0..shown.len() {
-                        ui_game_card(s, p, shown[i], card_w, i, mut v)
-                    }
-                })
+                let inner_w = if content_w > CONTENT_PAD * 2.0 + 40.0 { content_w - CONTENT_PAD * 2.0 } else { 260.0 }
+                if inner_w >= 1680.0 {
+                    let cols: [ui.GridTrack; 5] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                    let card_w = (inner_w - CARD_GAP * 4.0) / 5.0
+                    v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
+                        for i in 0..shown.len() {
+                            ui_game_card(s, p, shown[i], card_w, i, mut v)
+                        }
+                    })
+                } else if inner_w >= 1240.0 {
+                    let cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                    let card_w = (inner_w - CARD_GAP * 3.0) / 4.0
+                    v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
+                        for i in 0..shown.len() {
+                            ui_game_card(s, p, shown[i], card_w, i, mut v)
+                        }
+                    })
+                } else if inner_w >= 680.0 {
+                    let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                    let card_w = (inner_w - CARD_GAP * 2.0) / 3.0
+                    v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
+                        for i in 0..shown.len() {
+                            ui_game_card(s, p, shown[i], card_w, i, mut v)
+                        }
+                    })
+                } else {
+                    let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                    let card_w = (inner_w - CARD_GAP) / 2.0
+                    v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
+                        for i in 0..shown.len() {
+                            ui_game_card(s, p, shown[i], card_w, i, mut v)
+                        }
+                    })
+                }
             }
         })
     })
@@ -1368,17 +1394,18 @@ fn ui_game_card(s: UiState, p: Palette, game_idx: u64, card_w: f32, slot_ix: u64
         v.on_click(UiMsg.OpenGame(game_idx))
         v.describe_click_label("Open details for ${game.title}")
         let cov_w = if card_w > 40.0 { card_w } else { 320.0 }
+        let cov_h = cov_w * (UI_COVER_H.to_f32() / UI_COVER_W.to_f32())
         let cover_id = match s.covers.lookup(game.slug) {
             .Some(id) => id
             .None => ui.ImageId.none()
         }
         let has_cover = !cover_id.is_none()
-        v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: 148.0 } }, |mut v| {
-            v.canvas_static("art", ui.Size { w: cov_w, h: 148.0 }, |mut c| {
-                cover_paint(cover_hash(game.slug), cov_w, 148.0, mut c)
+        v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: cov_h } }, |mut v| {
+            v.canvas_static("art", ui.Size { w: cov_w, h: cov_h }, |mut c| {
+                cover_paint(cover_hash(game.slug), cov_w, cov_h, mut c)
             })
             if has_cover {
-                v.image_styled("poster", ui.Size { w: cov_w, h: 148.0 }, cover_id, ui.StyleId.none())
+                v.image_styled("poster", ui.Size { w: cov_w, h: cov_h }, cover_id, ui.StyleId.none())
             }
             let scrim_st = v.style(ui.Style {
                 gradient: .Some(ui.Gradient {
@@ -1561,9 +1588,11 @@ fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) 
                     cover_paint(cover_hash(game.slug) ^ 0x9e3779b9u64, hero_w, 190.0, mut c)
                 })
                 if has_hero_cover {
-                    let poster_w = 190.0 * (480.0 / 222.0)
-                    v.row("hero_photo_row", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start }, |mut v| {
-                        v.image_styled("hero_poster", ui.Size { w: poster_w, h: 190.0 }, hero_cover, ui.StyleId.none())
+                    let max_poster_w = 190.0 * (UI_COVER_W.to_f32() / UI_COVER_H.to_f32())
+                    let poster_w = if hero_w < max_poster_w { hero_w } else { max_poster_w }
+                    let poster_h = poster_w * (UI_COVER_H.to_f32() / UI_COVER_W.to_f32())
+                    v.row("hero_photo_row", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }, |mut v| {
+                        v.image_styled("hero_poster", ui.Size { w: poster_w, h: poster_h }, hero_cover, ui.StyleId.none())
                     })
                     let side_st = v.style(ui.Style {
                         gradient: .Some(ui.Gradient {

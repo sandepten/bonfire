@@ -697,3 +697,28 @@ test "conflict callout directives and copy snippet map to Push, Pull, and CopySn
     let rebuild = navigate(mut s, UiMsg.RebuildRegistry)
     assert rebuild is UiEffect.RebuildRegistry
 }
+
+test "library card covers preserve 480x222 aspect ratio across small, default, wide, and ultrawide viewports" {
+    let widths: [f32; 4] = [800.0, 1280.0, 1920.0, 2560.0]
+    let target_ratio = 480.0 / 222.0
+    for i in 0..widths.len() {
+        let vw = widths[i]
+        let st = demo_state()
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<UiMsg>(4096u64, vw, 1080.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw_app)
+        let card0 = ui.key("root").child("main").child("content").child("library_view").child("library_scroll").child("games_grid").index(0u64)
+        let cover_id = card0.child("cover")
+        let opt = w.slab.v.decl.find(cover_id)
+        assert opt is .Some(_)
+        if opt is .Some(node) {
+            let r = w.slab.shown.presented[node.to_u64()]
+            assert r.w > 100.0
+            assert r.h > 40.0
+            let ratio = r.w / r.h
+            let diff = if ratio > target_ratio { ratio - target_ratio } else { target_ratio - ratio }
+            assert diff < 0.08
+        }
+    }
+}
