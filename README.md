@@ -2,6 +2,14 @@
 
 A native Linux game save manager and sync vault built in [Blood](https://github.com/anomalyco/blood), with a dark Heroic Games Launcher–inspired desktop UI and a JSON-capable CLI for distro-hop-proof backups over an rclone cloud mount (such as Google Drive).
 
+## Screenshots
+
+### Library
+![Bonfire Library with real game posters, status badges, and Google Drive mount status](docs/screenshots/library.jpg)
+
+### Game Detail & Multi-Profile Saves
+![Bonfire Game Detail view with hero poster, profile switcher, snapshots, archives, and Heroic wrapper snippet](docs/screenshots/game-detail.jpg)
+
 ## Why
 
 Symlinking Wine/Proton save folders directly into an rclone FUSE mount risks file-locking issues and save corruption if connectivity drops mid-game. Bonfire keeps saves on fast local storage and syncs them atomically to a clean, human-readable per-game vault on your cloud mount, with three-way conflict detection and pre-overwrite snapshots.
@@ -61,6 +69,8 @@ Run the desktop UI:
 
 ```sh
 bonfire ui
+bonfire ui --tab discover
+bonfire ui --game <slug>
 ```
 
 Run headless CLI commands:

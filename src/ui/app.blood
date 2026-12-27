@@ -2542,11 +2542,41 @@ fn ui_upload_covers(mut s: UiState, mut r: ui.app.Runner<ui.app.Main, UiMsg>) ne
 }
 
 /// Opens the Bonfire native dark desktop window (1280 x 800) and runs until closed.
+/// Supports optional `--game <slug>` and `--tab <library|attention|discover|archives|activity|settings>`.
 /// Returns `0` on clean exit, `2` if the window could not be opened.
 pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let cfg = load_config(home_dir())
     let st = ui_new_state(cfg)
     refresh_all(mut st)
+    let args = std.os.args()
+    let tab_opt = match parse_flag_value(args, "--tab") {
+        .Some(v) => Option.Some(v)
+        .None => std.sys.Env.var("BONFIRE_TAB")
+    }
+    if tab_opt is .Some(tab_name) {
+        if tab_name == "library" { st.tab = .Library }
+        else if tab_name == "attention" { st.tab = .Attention }
+        else if tab_name == "discover" { st.tab = .Discover }
+        else if tab_name == "archives" { st.tab = .Archives }
+        else if tab_name == "activity" { st.tab = .Activity }
+        else if tab_name == "settings" { st.tab = .Settings }
+    }
+    let game_opt = match parse_flag_value(args, "--game") {
+        .Some(v) => Option.Some(v)
+        .None => std.sys.Env.var("BONFIRE_GAME")
+    }
+    if game_opt is .Some(target_slug) {
+        for i in 0..st.games.len() {
+            if st.games[i].slug == target_slug {
+                st.selected = .Some(i)
+                let pid = effective_active_profile(st.games[i])
+                st.snapshots = list_profile_snapshots(st.cfg, target_slug, pid)
+                break
+            }
+        }
+    }
+    let shot_path = parse_flag_value(args, "--screenshot")
+    let shot_taken = false
     let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
     defer r.close()
     let s = move st
@@ -2589,6 +2619,13 @@ pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Pr
                         draw_app(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
+                    if !shot_taken && shot_path is .Some(out_path) {
+                        let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                            let _ = sh.screenshot(out_path)
+                        })
+                        shot_taken = true
+                        r.request_quit()
+                    }
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
