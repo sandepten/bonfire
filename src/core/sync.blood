@@ -269,8 +269,18 @@ priv fn sv_sort_snapshots(mut snaps: Vec<SnapshotInfo>) {
 }
 
 pub fn list_snapshots(cfg: Config, slug: str) -> Vec<SnapshotInfo> needs { std.sys.Fs } {
+    let pid = sv_active_profile_slug(cfg, slug)
+    list_profile_snapshots(cfg, slug, pid)
+}
+
+priv fn sv_active_profile_slug(cfg: Config, slug: str) -> str needs { std.sys.Fs } {
+    let game = load_game(cfg, slug) catch { _ => return "default" }
+    effective_active_profile(game)
+}
+
+pub fn list_profile_snapshots(cfg: Config, slug: str, profile_id: str) -> Vec<SnapshotInfo> needs { std.sys.Fs } {
     let out: Vec<SnapshotInfo> = []
-    let root = game_snapshots_dir(cfg, slug)
+    let root = profile_snapshots_dir(cfg, slug, profile_id)
     let entries = std.sys.Fs.list(root) catch { _ => return out }
     for e in entries {
         if (e.kind is std.sys.FileKind.Dir) {
@@ -332,21 +342,32 @@ priv fn sv_local_records(cfg: Config, game: Game) -> Vec<FileRecord> needs { std
     out
 }
 
-priv fn sv_remote_records(cfg: Config, slug: str) -> Vec<FileRecord> needs { std.sys.Fs } {
-    scan_dir(game_latest_dir(cfg, slug), cfg.ignore_globs.view_of())
+priv fn sv_remote_records(cfg: Config, slug: str, profile_id: str) -> Vec<FileRecord> needs { std.sys.Fs } {
+    scan_dir(profile_latest_dir(cfg, slug, profile_id), cfg.ignore_globs.view_of())
 }
 
-priv fn sv_state_files(cfg: Config, slug: str) -> Vec<FileRecord> needs { std.sys.Fs } {
-    let st = load_state(cfg, slug)
+priv fn sv_state_files(cfg: Config, slug: str, profile_id: str) -> Vec<FileRecord> needs { std.sys.Fs } {
+    let st = load_state_for_profile(cfg, slug, profile_id)
     match st {
         .Some(v) => v.files,
         .None => [],
     }
 }
 
+priv fn sv_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    .Some(st.len)
+}
+
 pub fn create_snapshot(cfg: Config, game: Game, label: str, from_remote: bool) -> SnapshotInfo needs { std.sys.Fs } fails { std.sys.IoError } {
-    ensure_game_dirs(cfg, game.slug)?
-    let root = game_snapshots_dir(cfg, game.slug)
+    create_profile_snapshot(cfg, game, effective_active_profile(game), label, from_remote)?
+}
+
+pub fn create_profile_snapshot(cfg: Config, game: Game, profile_id: str, label: str, from_remote: bool) -> SnapshotInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
+    let pg = game_for_profile(game, pid)
+    ensure_profile_dirs(cfg, game.slug, pid)?
+    let root = profile_snapshots_dir(cfg, game.slug, pid)
     std.sys.Fs.make_dir_all(root)?
     let base_time = sv_stat_time(root)
     let base = if (base_time.len() > 0) { "snap-${base_time}" } else { "snap" }
@@ -364,7 +385,7 @@ pub fn create_snapshot(cfg: Config, game: Game, label: str, from_remote: bool) -
     let file_count: u64 = 0
     let total_bytes: u64 = 0
     if (from_remote) {
-        let source_root = game_latest_dir(cfg, game.slug)
+        let source_root = profile_latest_dir(cfg, game.slug, pid)
         let recs = scan_dir(source_root, cfg.ignore_globs.view_of())
         for rec in recs {
             let source = "${source_root}/${rec.rel_path}"
@@ -375,7 +396,7 @@ pub fn create_snapshot(cfg: Config, game: Game, label: str, from_remote: bool) -
             total_bytes += rec.size_bytes
         }
     } else {
-        for spec in game.live_paths {
+        for spec in pg.live_paths {
             let recs = scan_dir(spec.path, cfg.ignore_globs.view_of())
             for rec in recs {
                 let rel = if (spec.subpath.len() > 0) { "${spec.subpath}/${rec.rel_path}" } else { rec.rel_path.clone() }
@@ -406,9 +427,15 @@ pub fn create_snapshot(cfg: Config, game: Game, label: str, from_remote: bool) -
 }
 
 pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sys.Fs } {
-    let local = sv_local_records(cfg, game)
-    let remote = sv_remote_records(cfg, game.slug)
-    let baseline = sv_state_files(cfg, game.slug)
+    inspect_game_profile_status(cfg, game, effective_active_profile(game))
+}
+
+pub fn inspect_game_profile_status(cfg: Config, game: Game, profile_id: str) -> GameStatus needs { std.sys.Fs } {
+    let pid = effective_profile_id(profile_id)
+    let pg = game_for_profile(game, pid)
+    let local = sv_local_records(cfg, pg)
+    let remote = sv_remote_records(cfg, game.slug, pid)
+    let baseline = sv_state_files(cfg, game.slug, pid)
     let plan = plan_sync(game.slug, local.view_of(), remote.view_of(), baseline.view_of(), .Auto)
     let local_bytes: u64 = 0
     for r in local {
@@ -418,14 +445,38 @@ pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sy
     for r in remote {
         remote_bytes += r.size_bytes
     }
+    let archive_count: u64 = 0
     let archive_bytes: u64 = 0
-    for a in game.archives {
+    let archive_names: Vec<str> = []
+    for i in 0..pg.archives.len() {
+        let a = pg.archives[i]
+        archive_count += 1
         archive_bytes += a.size_bytes
+        archive_names.push(a.filename.clone())
     }
-    let snaps = list_snapshots(cfg, game.slug)
+    let arch_dir = profile_archive_dir(cfg, game.slug, pid)
+    let arch_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(arch_dir) catch { _ => Vec.new() }
+    for e in arch_entries {
+        if (e.kind is std.sys.FileKind.File) {
+            let seen = false
+            for j in 0..archive_names.len() {
+                if (archive_names[j] == e.name) {
+                    seen = true
+                }
+            }
+            if (!seen) {
+                archive_count += 1
+                let size_opt = sv_file_size("${arch_dir}/${e.name}")
+                if (size_opt is .Some(sz)) {
+                    archive_bytes += sz
+                }
+            }
+        }
+    }
+    let snaps = list_profile_snapshots(cfg, game.slug, pid)
     let snapshot_count = snaps.len()
     let local_exists = false
-    for spec in game.live_paths {
+    for spec in pg.live_paths {
         if (std.sys.Fs.exists(spec.path) catch { _ => false }) {
             local_exists = true
         }
@@ -433,10 +484,10 @@ pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sy
     if (local.len() > 0) {
         local_exists = true
     }
-    let remote_exists = remote.len() > 0 || (std.sys.Fs.exists(game_latest_dir(cfg, game.slug)) catch { _ => false })
-    let kind: GameStatusKind = if (game.mode is .ArchiveOnly || (game.live_paths.len() == 0 && game.archives.len() > 0)) {
+    let remote_exists = remote.len() > 0 || (std.sys.Fs.exists(profile_latest_dir(cfg, game.slug, pid)) catch { _ => false })
+    let kind: GameStatusKind = if (pg.mode is .ArchiveOnly || (pg.live_paths.len() == 0 && archive_count > 0)) {
         .Archived
-    } else if (game.live_paths.len() == 0) {
+    } else if (pg.live_paths.len() == 0) {
         .NotConfigured
     } else if (plan.conflict_count > 0) {
         .Conflict
@@ -464,7 +515,7 @@ pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sy
         local_bytes: local_bytes,
         remote_files: remote.len(),
         remote_bytes: remote_bytes,
-        archive_count: game.archives.len(),
+        archive_count: archive_count,
         archive_bytes: archive_bytes,
         snapshot_count: snapshot_count,
         conflict_count: plan.conflict_count,
@@ -493,34 +544,74 @@ priv fn sv_synced_baseline(local: [FileRecord], remote: [FileRecord]) -> Vec<Fil
     out
 }
 
-priv fn sv_push_file(cfg: Config, game: Game, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sv_push_file(cfg: Config, game: Game, profile_id: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = sv_local_path_for(game, rel)
     let source = match found {
         .Some(p) => p,
         .None => return false,
     }
-    let target = "${game_latest_dir(cfg, game.slug)}/${rel}"
+    let target = "${profile_latest_dir(cfg, game.slug, profile_id)}/${rel}"
     sv_ensure_parent(target)?
     let _ = std.sys.Fs.copy_file(source, target)?
     true
 }
 
-priv fn sv_pull_file(cfg: Config, game: Game, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sv_pull_file(cfg: Config, game: Game, profile_id: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = sv_local_path_for(game, rel)
     let target = match found {
         .Some(p) => p,
         .None => return false,
     }
-    let source = "${game_latest_dir(cfg, game.slug)}/${rel}"
+    let source = "${profile_latest_dir(cfg, game.slug, profile_id)}/${rel}"
     sv_ensure_parent(target)?
     let _ = std.sys.Fs.copy_file(source, target)?
     true
 }
 
-priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sv_save_sync_meta(cfg: Config, orig_game: Game, profile_id: str, pg: Game, now: str, note: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
+    let base = load_game(cfg, orig_game.slug) catch { _ => orig_game.clone() }
+    if (base.profiles.len() == 0 && orig_game.profiles.len() > 0) {
+        base.profiles = orig_game.profiles.clone()
+    }
+    let updated = base.clone()
+    let profs = ensure_default_profiles(base)
+    let out: Vec<SaveProfile> = []
+    let found = false
+    for i in 0..profs.len() {
+        let p = profs[i].clone()
+        if (p.id == pid) {
+            p.last_synced_at = now.clone()
+            p.last_sync_note = note.clone()
+            found = true
+        }
+        out.push(move p)
+    }
+    if (!found && pid != "default") {
+        out.push(SaveProfile {
+            id: pid.clone(),
+            name: pid.clone(),
+            live_paths: pg.live_paths.clone(),
+            notes: "",
+            archives: pg.archives.clone(),
+            last_synced_at: now.clone(),
+            last_sync_note: note.clone(),
+        })
+    }
+    updated.profiles = out
+    if (pid == "default") {
+        updated.last_synced_at = now.clone()
+        updated.last_sync_note = note.clone()
+    }
+    save_game(cfg, updated)?
+    let _ = rebuild_registry(cfg)?
+}
+
+priv fn sv_execute_sync(cfg: Config, orig_game: Game, game: Game, profile_id: str, direction: SyncDirection, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
     let local = sv_local_records(cfg, game)
-    let remote = sv_remote_records(cfg, game.slug)
-    let baseline = sv_state_files(cfg, game.slug)
+    let remote = sv_remote_records(cfg, game.slug, pid)
+    let baseline = sv_state_files(cfg, game.slug, pid)
     let plan = plan_sync(game.slug, local.view_of(), remote.view_of(), baseline.view_of(), direction)
     if (dry_run) {
         let message = "dry run: ${plan.push_count} push, ${plan.pull_count} pull, ${plan.conflict_count} conflict"
@@ -547,14 +638,14 @@ priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_r
             dry_run: false,
         }
     }
-    ensure_game_dirs(cfg, game.slug)?
+    ensure_profile_dirs(cfg, game.slug, pid)?
     let snapshot_id = ""
     if (plan.push_count > 0) {
-        let snap = create_snapshot(cfg, game, "pre-push", true)?
+        let snap = create_profile_snapshot(cfg, game, pid, "pre-push", true)?
         snapshot_id = snap.id.clone()
     }
     if (plan.pull_count > 0) {
-        let snap = create_snapshot(cfg, game, "pre-pull", false)?
+        let snap = create_profile_snapshot(cfg, game, pid, "pre-pull", false)?
         snapshot_id = snap.id.clone()
     }
     let pushed: u64 = 0
@@ -563,12 +654,12 @@ priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_r
     for action in plan.actions {
         match action.kind {
             .PushFile => {
-                if (sv_push_file(cfg, game, action.rel_path)?) {
+                if (sv_push_file(cfg, game, pid, action.rel_path)?) {
                     pushed += 1
                 }
             }
             .PullFile => {
-                if (sv_pull_file(cfg, game, action.rel_path)?) {
+                if (sv_pull_file(cfg, game, pid, action.rel_path)?) {
                     pulled += 1
                 }
             }
@@ -581,20 +672,16 @@ priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_r
         }
     }
     let local_after = sv_local_records(cfg, game)
-    let remote_after = sv_remote_records(cfg, game.slug)
+    let remote_after = sv_remote_records(cfg, game.slug, pid)
     let files = sv_synced_baseline(local_after.view_of(), remote_after.view_of())
     let state = SyncState {
         slug: game.slug.clone(),
         synced_at: now.clone(),
         files: files,
     }
-    save_state(cfg, state)?
-    let updated = game.clone()
-    updated.last_synced_at = now.clone()
+    save_state_for_profile(cfg, pid, state)?
     let message = if (pushed == 0 && pulled == 0) { "already in sync" } else { "pushed ${pushed}, pulled ${pulled}" }
-    updated.last_sync_note = message.clone()
-    save_game(cfg, updated)?
-    let _ = rebuild_registry(cfg)?
+    sv_save_sync_meta(cfg, orig_game, pid, game, now, message.clone())?
     SyncResult {
         slug: game.slug.clone(),
         ok: true,
@@ -607,10 +694,12 @@ priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_r
     }
 }
 
-pub fn execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn execute_profile_sync(cfg: Config, game: Game, profile_id: str, direction: SyncDirection, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    let pid = effective_profile_id(profile_id)
     let now = utc_timestamp_now()
     let slug = game.slug.clone()
-    let res = sv_execute_sync(cfg, game, direction, dry_run, now.clone()) catch {
+    let pg = game_for_profile(game, pid)
+    let res = sv_execute_sync(cfg, game, pg, pid, direction, dry_run, now.clone()) catch {
         std.sys.IoError { .. } => SyncResult {
             slug: slug.clone(),
             ok: false,
@@ -632,6 +721,10 @@ pub fn execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: 
         })
     }
     res
+}
+
+pub fn execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    execute_profile_sync(cfg, game, effective_active_profile(game), direction, dry_run)
 }
 
 priv fn sv_rel_files(root: str) -> Vec<str> needs { std.sys.Fs } {
@@ -659,8 +752,8 @@ priv fn sv_rel_files(root: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn sv_find_snapshot(cfg: Config, slug: str, snapshot_id: str) -> Option<SnapshotInfo> needs { std.sys.Fs } {
-    let snaps = list_snapshots(cfg, slug)
+priv fn sv_find_snapshot(cfg: Config, slug: str, profile_id: str, snapshot_id: str) -> Option<SnapshotInfo> needs { std.sys.Fs } {
+    let snaps = list_profile_snapshots(cfg, slug, profile_id)
     for s in snaps {
         if (s.id == snapshot_id) {
             return .Some(s.clone())
@@ -678,7 +771,8 @@ priv fn sv_snapshot_origin(info: SnapshotInfo) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn sv_restore_snapshot(cfg: Config, game: Game, info: SnapshotInfo, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sv_restore_snapshot(cfg: Config, orig_game: Game, game: Game, profile_id: str, info: SnapshotInfo, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
     let files_root = "${info.path}/files"
     let rels = sv_rel_files(files_root)
     let from_remote = sv_snapshot_origin(info.clone())
@@ -698,12 +792,12 @@ priv fn sv_restore_snapshot(cfg: Config, game: Game, info: SnapshotInfo, dry_run
             dry_run: true,
         }
     }
-    ensure_game_dirs(cfg, game.slug)?
+    ensure_profile_dirs(cfg, game.slug, pid)?
     let copied: u64 = 0
     for rel in rels {
         let source = "${files_root}/${rel}"
         if (from_remote) {
-            let target = "${game_latest_dir(cfg, game.slug)}/${rel}"
+            let target = "${profile_latest_dir(cfg, game.slug, pid)}/${rel}"
             sv_ensure_parent(target)?
             let _ = std.sys.Fs.copy_file(source, target)?
             copied += 1
@@ -717,19 +811,16 @@ priv fn sv_restore_snapshot(cfg: Config, game: Game, info: SnapshotInfo, dry_run
         }
     }
     let local_after = sv_local_records(cfg, game)
-    let remote_after = sv_remote_records(cfg, game.slug)
+    let remote_after = sv_remote_records(cfg, game.slug, pid)
     let files = sv_synced_baseline(local_after.view_of(), remote_after.view_of())
     let state = SyncState {
         slug: game.slug.clone(),
         synced_at: now.clone(),
         files: files,
     }
-    save_state(cfg, state)?
-    let updated = game.clone()
-    updated.last_synced_at = now.clone()
-    updated.last_sync_note = "restored snapshot ${info.id}"
-    save_game(cfg, updated)?
-    let _ = rebuild_registry(cfg)?
+    save_state_for_profile(cfg, pid, state)?
+    let note = "restored snapshot ${info.id}"
+    sv_save_sync_meta(cfg, orig_game, pid, game, now, note)?
     let pushed = if (from_remote) { copied } else { 0 }
     let pulled = if (from_remote) { 0 } else { copied }
     let message = "restored ${copied} files from ${info.id}"
@@ -745,10 +836,12 @@ priv fn sv_restore_snapshot(cfg: Config, game: Game, info: SnapshotInfo, dry_run
     }
 }
 
-pub fn restore_snapshot(cfg: Config, game: Game, snapshot_id: str, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn restore_profile_snapshot(cfg: Config, game: Game, profile_id: str, snapshot_id: str, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    let pid = effective_profile_id(profile_id)
     let now = utc_timestamp_now()
     let slug = game.slug.clone()
-    let found = sv_find_snapshot(cfg, game.slug, snapshot_id)
+    let pg = game_for_profile(game, pid)
+    let found = sv_find_snapshot(cfg, game.slug, pid, snapshot_id)
     let info = match found {
         .Some(v) => v,
         .None => {
@@ -774,7 +867,7 @@ pub fn restore_snapshot(cfg: Config, game: Game, snapshot_id: str, dry_run: bool
             return missing
         }
     }
-    let res = sv_restore_snapshot(cfg, game, info, dry_run, now.clone()) catch {
+    let res = sv_restore_snapshot(cfg, game, pg, pid, info, dry_run, now.clone()) catch {
         std.sys.IoError { .. } => SyncResult {
             slug: slug.clone(),
             ok: false,
@@ -796,6 +889,10 @@ pub fn restore_snapshot(cfg: Config, game: Game, snapshot_id: str, dry_run: bool
         })
     }
     res
+}
+
+pub fn restore_snapshot(cfg: Config, game: Game, snapshot_id: str, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    restore_profile_snapshot(cfg, game, effective_active_profile(game), snapshot_id, dry_run)
 }
 
 priv fn sv_sha256_hex(data: [u8]) -> str {

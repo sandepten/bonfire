@@ -111,6 +111,20 @@ pub struct Game {
     pub onboarded_at: str = ""
     pub last_synced_at: str = ""
     pub last_sync_note: str = ""
+    pub active_profile: str = "default"
+    pub profiles: Vec<SaveProfile> = []
+    pub cover_url: str = ""
+}
+
+@derive(std.Json)
+pub struct SaveProfile {
+    pub id: str
+    pub name: str
+    pub live_paths: Vec<LivePathSpec> = []
+    pub notes: str = ""
+    pub archives: Vec<ArchiveEntry> = []
+    pub last_synced_at: str = ""
+    pub last_sync_note: str = ""
 }
 
 @derive(std.Json)
@@ -420,6 +434,126 @@ pub fn game_snapshots_dir(cfg: Config, slug: str) -> str {
 
 pub fn game_archive_dir(cfg: Config, slug: str) -> str {
     "${cfg.cloud_root}/games/${slug}/archive"
+}
+
+pub fn game_cover_path(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/cover.jpg"
+}
+
+pub fn cover_cache_dir(home: str) -> str {
+    "${home}/.cache/bonfire/covers"
+}
+
+pub fn effective_profile_id(id: str) -> str {
+    let trimmed = id.trim()
+    if (trimmed.len() == 0) { "default" } else { trimmed.clone() }
+}
+
+pub fn is_default_profile(id: str) -> bool {
+    let p = effective_profile_id(id)
+    p == "default"
+}
+
+pub fn profile_dir(cfg: Config, slug: str, profile_id: str) -> str {
+    let pid = effective_profile_id(profile_id)
+    if (pid == "default") {
+        "${cfg.cloud_root}/games/${slug}"
+    } else {
+        "${cfg.cloud_root}/games/${slug}/profiles/${pid}"
+    }
+}
+
+pub fn profile_state_path(cfg: Config, slug: str, profile_id: str) -> str {
+    "${profile_dir(cfg, slug, profile_id)}/state.json"
+}
+
+pub fn profile_latest_dir(cfg: Config, slug: str, profile_id: str) -> str {
+    "${profile_dir(cfg, slug, profile_id)}/latest"
+}
+
+pub fn profile_snapshots_dir(cfg: Config, slug: str, profile_id: str) -> str {
+    "${profile_dir(cfg, slug, profile_id)}/snapshots"
+}
+
+pub fn profile_archive_dir(cfg: Config, slug: str, profile_id: str) -> str {
+    "${profile_dir(cfg, slug, profile_id)}/archive"
+}
+
+pub fn effective_active_profile(game: Game) -> str {
+    effective_profile_id(game.active_profile)
+}
+
+pub fn game_has_profiles(game: Game) -> bool {
+    game.profiles.len() > 0
+}
+
+pub fn find_profile_index(game: Game, profile_id: str) -> Option<u64> {
+    let pid = effective_profile_id(profile_id)
+    for i in 0..game.profiles.len() {
+        if (game.profiles[i].id == pid) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ensure_default_profiles(game: Game) -> Vec<SaveProfile> {
+    if (game.profiles.len() > 0) {
+        let out: Vec<SaveProfile> = []
+        for i in 0..game.profiles.len() {
+            out.push(game.profiles[i].clone())
+        }
+        return out
+    }
+    let live_copy: Vec<LivePathSpec> = []
+    for i in 0..game.live_paths.len() {
+        live_copy.push(game.live_paths[i].clone())
+    }
+    let arch_copy: Vec<ArchiveEntry> = []
+    for i in 0..game.archives.len() {
+        arch_copy.push(game.archives[i].clone())
+    }
+    [
+        SaveProfile {
+            id: "default"
+            name: "Default"
+            live_paths: live_copy
+            notes: ""
+            archives: arch_copy
+            last_synced_at: game.last_synced_at.clone()
+            last_sync_note: game.last_sync_note.clone()
+        }
+    ]
+}
+
+pub fn game_for_profile(game: Game, profile_id: str) -> Game {
+    let pid = effective_profile_id(profile_id)
+    let profs = ensure_default_profiles(game)
+    let live = game.live_paths.clone()
+    let arch = game.archives.clone()
+    let last_at = game.last_synced_at.clone()
+    let last_note = game.last_sync_note.clone()
+    for i in 0..profs.len() {
+        if (profs[i].id == pid) {
+            if (profs[i].live_paths.len() > 0 || pid != "default") {
+                live = profs[i].live_paths.clone()
+            }
+            if (profs[i].archives.len() > 0 || pid != "default") {
+                arch = profs[i].archives.clone()
+            }
+            last_at = profs[i].last_synced_at.clone()
+            last_note = profs[i].last_sync_note.clone()
+            break
+        }
+    }
+    let g = game.clone()
+    g.active_profile = pid
+    g.live_paths = live
+    g.archives = arch
+    g.last_synced_at = last_at
+    g.last_sync_note = last_note
+    g.profiles = profs
+    g
 }
 
 pub fn registry_path(cfg: Config) -> str {

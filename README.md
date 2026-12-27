@@ -31,6 +31,21 @@ Symlinking Wine/Proton save folders directly into an rclone FUSE mount risks fil
 - **Agent-friendly CLI** with `--json` on all commands (`list`, `status`, `add`, `remove`, `discover`, `onboard`, `sync`, `snapshot`, `restore`, `migrate`, `registry rebuild`, `config show`, `wrap`, `ui`).
 - **Safe by default**: copy-only migration, dry-run defaults, pre-overwrite snapshots, atomic temp-write plus rename, and explicit conflict handling.
 
+## Project Layout
+
+```text
+src/
+├── main.blood                  # CLI vs desktop UI entrypoint
+├── core/{model,store,sync}.blood
+├── discover/{discover,art}.blood
+├── cli/cli.blood
+└── ui/{theme,app}.blood
+tests/
+├── store_sync_tests.blood
+├── discover_cli_tests.blood
+└── ui_tests.blood
+```
+
 ## Build & Run
 
 Requires Blood `0.0.24+`, Clang 19+, a Vulkan driver, `wgpu-native` v29 in `/usr/local`, and development headers for Wayland, XCB, `xkbcommon`, FreeType, HarfBuzz, and Fontconfig.
@@ -55,6 +70,9 @@ bonfire discover --json
 bonfire list
 bonfire sync <slug> --dry-run
 bonfire sync --all
+bonfire profile list <slug>
+bonfire profile add <slug> --id playthrough-2 --name "Playthrough 2"
+bonfire art fetch --all
 bonfire wrap --game <slug> -- <command...>
 ```
 

@@ -47,8 +47,10 @@ test "faceted cover art and brand mark stay within canvas limits" {
     assert ui.canvas.Ctx.dropped(c) == 0u64
     let b = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 36.0, 36.0), 0u64)
     brand_paint(36.0, mut b)
-    assert ui.canvas.Ctx.tri_len(b) == 6u64
-    assert ui.canvas.Ctx.len(b) == 2u64
+    assert ui.canvas.Ctx.tri_len(b) >= 20u64
+    assert ui.canvas.Ctx.tri_len(b) <= ui.canvas.CTX_TRIS
+    assert ui.canvas.Ctx.len(b) >= 2u64
+    assert ui.canvas.Ctx.len(b) <= ui.canvas.CTX_STROKES
     assert ui.canvas.Ctx.dropped(b) == 0u64
     // Degenerate sizes are ignored rather than trapping.
     let z = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 0.0, 0.0), 0u64)
@@ -424,6 +426,246 @@ test "headless frames expose detail conflict controls, Restore, Copy, manual for
     assert gw.slab.v.decl.find(gbase.child("rebuild")) is .Some(_)
     assert gw.slab.v.decl.find(gbase.child("refresh_library")) is .Some(_)
     assert gw.slab.v.decl.find(gbase.child("open_drive_root")) is .Some(_)
+}
+
+test "profiles drive chips, creation, switching, removal, and badge labels" {
+    let g = demo_state().games[0u64]
+    assert profile_name_for(g, "default") == "Default"
+    assert profile_name_for(g, "missing") == "Default"
+    assert profile_badge_for(g) == "1 profile"
+
+    let s = demo_state()
+    let seeded = ensure_default_profiles(s.games[0u64])
+    seeded.push(SaveProfile {
+        id: "new-playthrough"
+        name: "New Playthrough"
+        live_paths: s.games[0u64].live_paths.clone()
+        notes: ""
+        archives: []
+        last_synced_at: ""
+        last_sync_note: ""
+    })
+    s.games[0u64].profiles = seeded
+    assert profile_badge_for(s.games[0u64]) == "2 profiles"
+    assert profile_name_for(s.games[0u64], "new-playthrough") == "New Playthrough"
+
+    let e_switch = navigate(mut s, UiMsg.SelectProfile(0u64, "new-playthrough"))
+    match e_switch {
+        .SetProfile(ix, pid) => {
+            assert ix == 0u64
+            assert pid == "new-playthrough"
+        }
+        _ => assert false
+    }
+    assert navigate(mut s, UiMsg.SelectProfile(0u64, "default")) is UiEffect.None
+    assert navigate(mut s, UiMsg.SelectProfile(0u64, "unknown")) is UiEffect.None
+
+    // Inline create form: toggle, name, duplicate guard, and valid create effect.
+    assert navigate(mut s, UiMsg.ToggleProfileForm) is UiEffect.None
+    assert s.profile_form_open
+    assert navigate(mut s, UiMsg.CreateProfile(0u64)) is UiEffect.None
+    assert s.toast is .Some(_)
+    navigate(mut s, UiMsg.ProfileNameChanged("New Playthrough"))
+    assert navigate(mut s, UiMsg.CreateProfile(0u64)) is UiEffect.None
+    navigate(mut s, UiMsg.ProfileNameChanged("Second Run"))
+    let e_add = navigate(mut s, UiMsg.CreateProfile(0u64))
+    match e_add {
+        .AddProfile(ix, pid, name) => {
+            assert ix == 0u64
+            assert pid == "second-run"
+            assert name == "Second Run"
+        }
+        _ => assert false
+    }
+
+    // Default profile cannot be removed; custom profiles can.
+    assert navigate(mut s, UiMsg.RemoveProfile(0u64, "default")) is UiEffect.None
+    let e_remove = navigate(mut s, UiMsg.RemoveProfile(0u64, "new-playthrough"))
+    match e_remove {
+        .RemoveProfile(ix, pid) => {
+            assert ix == 0u64
+            assert pid == "new-playthrough"
+        }
+        _ => assert false
+    }
+    assert navigate(mut s, UiMsg.RemoveProfile(0u64, "missing")) is UiEffect.None
+}
+
+test "fetch posters action maps to effect and poster covers render in library and detail" {
+    let s = demo_state()
+    assert cover_count(s) == 0u64
+    assert poster_count_label(s) == "0 posters"
+    let e_fetch = navigate(mut s, UiMsg.FetchPosters)
+    assert e_fetch is UiEffect.FetchPosters
+    assert cover_count(s) == 0u64
+
+    let slot = match ui.ExternalSlot.new(1u32) {
+        .Some(v) => v
+        .None => return
+    }
+    let id = ui.ImageId.external(slot)
+    let cs = demo_state()
+    cs.covers.insert("hades", id)
+    assert cover_count(cs) == 1u64
+    assert poster_count_label(cs) == "1 poster"
+
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(cs, mut sh, ui.OutlineText {}, draw_app)
+    assert w.slab.v.decl.canvases.len() == 7u64
+    assert w.slab.v.decl.images.len() == 1u64
+    let card = ui.key("root").child("main").child("content").child("library_view").child("library_scroll").child("games_grid").index(0u64)
+    assert w.slab.v.decl.find(card.child("cover").child("poster")) is .Some(_)
+    assert w.slab.v.decl.find(card.child("cover").child("cover_bottom").child("mono")) is .None
+    let toolbar = ui.key("root").child("main").child("content").child("library_view").child("header_wrap").child("top").child("actions")
+    assert w.slab.v.decl.find(toolbar.child("fetch_posters")) is .Some(_)
+    assert w.slab.v.decl.find(toolbar.child("poster_count")) is .Some(_)
+
+    let dslot = match ui.ExternalSlot.new(1u32) {
+        .Some(v) => v
+        .None => return
+    }
+    let did = ui.ImageId.external(dslot)
+    let ds = demo_detail_state()
+    ds.covers.insert("hades", did)
+    let dprofs = ensure_default_profiles(ds.games[0u64])
+    dprofs.push(SaveProfile {
+        id: "new-playthrough"
+        name: "New Playthrough"
+        live_paths: ds.games[0u64].live_paths.clone()
+        notes: ""
+        archives: []
+        last_synced_at: ""
+        last_sync_note: ""
+    })
+    ds.games[0u64].profiles = dprofs
+    let dsh = ui.Window.headless(.Dark)
+    let dw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(ds, mut dsh, ui.OutlineText {}, draw_app)
+    assert dw.slab.v.decl.canvases.len() == 2u64
+    assert dw.slab.v.decl.images.len() == 1u64
+    let base = ui.key("root").child("main").child("content").child("detail_view").child("detail_scroll")
+    assert dw.slab.v.decl.find(base.child("hero").child("hero_photo_row").child("hero_poster")) is .Some(_)
+    assert dw.slab.v.decl.find(base.child("hero").child("hero_bottom").child("mono")) is .None
+    let pbar = base.child("profiles_section").child("profiles_bar")
+    assert dw.slab.v.decl.find(pbar.child("profile_default")) is .Some(_)
+    assert dw.slab.v.decl.find(pbar.child("profile_new-playthrough")) is .Some(_)
+    assert dw.slab.v.decl.find(pbar.child("new_profile_toggle")) is .Some(_)
+    assert dw.slab.v.decl.find(pbar.child("remove_profile")) is .None
+
+    // Active custom profile shows Remove Profile, inline create row, and profile pills on cards.
+    let ds2 = demo_detail_state()
+    let d2profs = ensure_default_profiles(ds2.games[0u64])
+    d2profs.push(SaveProfile {
+        id: "new-playthrough"
+        name: "New Playthrough"
+        live_paths: ds2.games[0u64].live_paths.clone()
+        notes: ""
+        archives: []
+        last_synced_at: ""
+        last_sync_note: ""
+    })
+    ds2.games[0u64].profiles = d2profs
+    ds2.games[0u64].active_profile = "new-playthrough"
+    ds2.profile_form_open = true
+    ds2.profile_name = "Third Run"
+    let dsh2 = ui.Window.headless(.Dark)
+    let dw2 = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw2.prefer(.Instant)
+    let _ = dw2.step_with(ds2, mut dsh2, ui.OutlineText {}, draw_app)
+    assert dw2.slab.v.decl.find(base.child("profiles_section").child("profiles_bar").child("remove_profile")) is .Some(_)
+    let form = base.child("profiles_section").child("new_profile_row")
+    assert dw2.slab.v.decl.find(form.child("profile_name_col").child("profile_name")) is .Some(_)
+    assert dw2.slab.v.decl.find(form.child("create_profile")) is .Some(_)
+
+    let ls = demo_state()
+    let lprofs = ensure_default_profiles(ls.games[0u64])
+    lprofs.push(SaveProfile {
+        id: "new-playthrough"
+        name: "New Playthrough"
+        live_paths: ls.games[0u64].live_paths.clone()
+        notes: ""
+        archives: []
+        last_synced_at: ""
+        last_sync_note: ""
+    })
+    ls.games[0u64].profiles = lprofs
+    let lsh = ui.Window.headless(.Dark)
+    let lw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    lw.prefer(.Instant)
+    let _ = lw.step_with(ls, mut lsh, ui.OutlineText {}, draw_app)
+    let card0 = ui.key("root").child("main").child("content").child("library_view").child("library_scroll").child("games_grid").index(0u64)
+    assert lw.slab.v.decl.find(card0.child("cover").child("cover_top").child("profiles")) is .Some(_)
+
+    let gs = demo_state_for(.Settings)
+    let gsh = ui.Window.headless(.Dark)
+    let gw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    gw.prefer(.Instant)
+    let _ = gw.step_with(gs, mut gsh, ui.OutlineText {}, draw_app)
+    let sactions = ui.key("root").child("main").child("content").child("settings_view").child("header_wrap").child("top").child("actions")
+    assert gw.slab.v.decl.find(sactions.child("fetch_posters")) is .Some(_)
+    assert gw.slab.v.decl.find(sactions.child("poster_count")) is .Some(_)
+}
+
+test "profile effects create, switch, snapshot, sync, and remove against the vault" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bf-ui-prof-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let cfg = default_config(home)
+        let live = "${home}/Games/Heroic/Prefixes/RDR2/drive_c/users/steamuser/Documents/Rockstar Games/RDR2"
+        std.sys.Fs.make_dir_all(live)?
+        std.sys.write_text("${live}/SRDR30000", "save-data")?
+        let g = Game {
+            slug: "rdr2"
+            title: "Red Dead Redemption 2"
+            platform: .Heroic
+            mode: .CopySync
+            live_paths: [LivePathSpec { path: live.clone(), label: "saves", subpath: "" }]
+            tags: []
+            archives: []
+        }
+        save_game(cfg, g)?
+        let s = ui_new_state(cfg)
+        refresh_all(mut s)
+        assert s.games.len() == 1u64
+        s.selected = .Some(0u64)
+
+        navigate(mut s, UiMsg.ToggleProfileForm)
+        navigate(mut s, UiMsg.ProfileNameChanged("New Playthrough"))
+        let e_add = navigate(mut s, UiMsg.CreateProfile(0u64))
+        perform_effect(mut s, move e_add)
+        assert s.games[0u64].profiles.len() == 2u64
+        assert s.games[0u64].active_profile == "new-playthrough"
+        assert !s.profile_form_open
+        assert s.toast is .Some(_)
+
+        let e_default = navigate(mut s, UiMsg.SelectProfile(0u64, "default"))
+        perform_effect(mut s, move e_default)
+        assert s.games[0u64].active_profile == "default"
+
+        let e_new = navigate(mut s, UiMsg.SelectProfile(0u64, "new-playthrough"))
+        perform_effect(mut s, move e_new)
+        assert s.games[0u64].active_profile == "new-playthrough"
+
+        let e_snap = navigate(mut s, UiMsg.SnapshotGame(0u64))
+        perform_effect(mut s, move e_snap)
+        assert s.snapshots.len() >= 1u64
+        assert s.snapshots[0u64].label.contains("manual")
+
+        let e_push = navigate(mut s, UiMsg.SyncGame(0u64, .Push))
+        perform_effect(mut s, move e_push)
+        let e_restore = navigate(mut s, UiMsg.RestoreSnapshot(0u64, 0u64))
+        perform_effect(mut s, move e_restore)
+        assert s.toast is .Some(_)
+
+        let e_remove = navigate(mut s, UiMsg.RemoveProfile(0u64, "new-playthrough"))
+        perform_effect(mut s, move e_remove)
+        assert s.games[0u64].profiles.len() == 1u64
+        assert s.games[0u64].active_profile == "default"
+    }
 }
 
 test "conflict callout directives and copy snippet map to Push, Pull, and CopySnippet effects" {

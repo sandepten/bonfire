@@ -70,7 +70,7 @@ priv fn cli_usage_text() -> str {
     text.push("\n")
     text.push("Commands:\n")
     text.push("  list\n")
-    text.push("  status [<slug>]\n")
+    text.push("  status [<slug>] [--profile <id>]\n")
     text.push("  add --slug <slug> --title <title> --live-path <path> [--live-path <path>...]\n")
     text.push("      [--platform heroic|steam|linux|emulated|archive] [--mode copy|symlink|archive]\n")
     text.push("      [--prefix <dir>] [--exe <path>] [--engine <name>] [--steam-appid <id>]\n")
@@ -78,9 +78,14 @@ priv fn cli_usage_text() -> str {
     text.push("  remove <slug>\n")
     text.push("  discover\n")
     text.push("  onboard --name <title> [--exe <path>]\n")
-    text.push("  sync <slug>|--all [--direction auto|push|pull] [--dry-run]\n")
-    text.push("  snapshot <slug> [--label <text>] [--from-remote]\n")
-    text.push("  restore <slug> [--snapshot <id>] [--dry-run]\n")
+    text.push("  profile list <slug>\n")
+    text.push("  profile add <slug> --id <id> --name <name> [--live-path <path>...] [--notes <text>]\n")
+    text.push("  profile use <slug> <id>\n")
+    text.push("  profile remove <slug> <id>\n")
+    text.push("  sync <slug>|--all [--profile <id>] [--direction auto|push|pull] [--dry-run]\n")
+    text.push("  snapshot <slug> [--profile <id>] [--label <text>] [--from-remote]\n")
+    text.push("  restore <slug> [--profile <id>] [--snapshot <id>] [--dry-run]\n")
+    text.push("  art fetch [<slug>|--all] [--force]\n")
     text.push("  migrate --from <dir> [--dry-run] [--execute]\n")
     text.push("  registry rebuild\n")
     text.push("  config show\n")
@@ -177,6 +182,50 @@ pub fn first_positional(args: [str], start: u64, value_flags: [str]) -> Option<s
     .None
 }
 
+priv fn cli_positionals(args: [str], start: u64, value_flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = start
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--") {
+            break
+        }
+        if (a.starts_with("-")) {
+            if (a.contains("=")) {
+                i += 1
+            } else if (cli_in_slice(value_flags, a)) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cli_profile_index(game: Game, profile_id: str) -> Option<u64> {
+    let pid = effective_profile_id(profile_id)
+    let profs = ensure_default_profiles(game)
+    for i in 0..profs.len() {
+        if (profs[i].id == pid) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cli_apply_cover(cfg: Config, game: Game, res: ArtFetchResult) -> bool needs { std.sys.Fs } {
+    if (!res.ok || res.path.len() == 0) {
+        return false
+    }
+    let updated = game.clone()
+    updated.cover_path = res.path.clone()
+    try { save_game(cfg, updated)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 pub fn parse_platform(raw: str) -> Option<GamePlatform> {
     let low = cli_lower(raw.trim())
     if (low == "heroic") { return .Some(.Heroic) }
@@ -260,13 +309,19 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
     }
 
     if (cmd == "status") {
-        let slug_opt = first_positional(args, 1, [])
+        let profile_arg = parse_flag_value(args, "--profile") ?? ""
+        let profile_pid = profile_arg.trim()
+        let slug_opt = first_positional(args, 1, ["--profile"])
         if (slug_opt is .Some(slug_raw)) {
             let slug = slug_raw.trim()
             let games = list_games(cfg)
             match cli_find_game(games, slug) {
                 .Some(game) => {
-                    let st = inspect_game_status(cfg, game)
+                    let st = if (profile_pid.len() > 0) {
+                        inspect_game_profile_status(cfg, game, profile_pid)
+                    } else {
+                        inspect_game_status(cfg, game)
+                    }
                     if (json) {
                         cli_out("${std.json.encode(st.clone())}\n")
                     } else {
@@ -280,7 +335,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
         let games = list_games(cfg)
         let statuses: Vec<GameStatus> = []
         for i in 0..games.len() {
-            statuses.push(inspect_game_status(cfg, games[i]))
+            if (profile_pid.len() > 0) {
+                statuses.push(inspect_game_profile_status(cfg, games[i], profile_pid))
+            } else {
+                statuses.push(inspect_game_status(cfg, games[i]))
+            }
         }
         if (json) {
             cli_out("${std.json.encode(statuses.clone())}\n")
@@ -481,6 +540,231 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
         }
     }
 
+    if (cmd == "profile") {
+        let sub = first_positional(args, 1, []) ?? ""
+        if (sub == "list") {
+            let slug_opt = first_positional(args, 2, [])
+            let .Some(slug_raw) = slug_opt else { return cli_usage_error("profile list requires a game slug") }
+            let slug = slug_raw.trim()
+            let games = list_games(cfg)
+            match cli_find_game(games, slug) {
+                .Some(game) => {
+                    let profs = ensure_default_profiles(game)
+                    if (json) {
+                        cli_out("${std.json.encode(profs.clone())}\n")
+                    } else {
+                        let text = ""
+                        let active = effective_active_profile(game)
+                        for i in 0..profs.len() {
+                            let mark = if (profs[i].id == active) { " [active]" } else { "" }
+                            text.push("${profs[i].id}\t${profs[i].name}\t${profs[i].live_paths.len()} paths${mark}\n")
+                        }
+                        cli_out(text)
+                    }
+                    return 0
+                }
+                .None => return cli_error("game not found: ${slug}"),
+            }
+        }
+        if (sub == "add") {
+            let value_flags: Vec<str> = ["--id", "--name", "--live-path", "--notes"]
+            let slug_opt = first_positional(args, 2, value_flags)
+            let .Some(slug_raw) = slug_opt else { return cli_usage_error("profile add requires a game slug") }
+            let slug = slug_raw.trim()
+            let games = list_games(cfg)
+            match cli_find_game(games, slug) {
+                .Some(game) => {
+                    let id_opt = parse_flag_value(args, "--id")
+                    let .Some(id_raw) = id_opt else { return cli_usage_error("profile add requires --id <id>") }
+                    let name_opt = parse_flag_value(args, "--name")
+                    let .Some(name_raw) = name_opt else { return cli_usage_error("profile add requires --name <name>") }
+                    let pid = id_raw.trim()
+                    let pname = name_raw.trim()
+                    if (pid.is_empty() || pname.is_empty()) {
+                        return cli_usage_error("--id and --name cannot be empty")
+                    }
+                    let live_raws = parse_flag_values(args, "--live-path")
+                    let paths: Vec<LivePathSpec> = []
+                    for i in 0..live_raws.len() {
+                        let raw_path = live_raws[i].trim()
+                        if (raw_path.is_empty()) {
+                            return cli_usage_error("--live-path cannot be empty")
+                        }
+                        paths.push(LivePathSpec { path: expand_path(raw_path, home), label: "saves", subpath: "" })
+                    }
+                    let notes = parse_flag_value(args, "--notes") ?? ""
+                    let updated = add_game_profile(cfg, game, pid, pname, paths, notes) catch {
+                        std.sys.IoError { .. } => return cli_error("failed to add profile: ${pid}"),
+                    }
+                    append_activity(cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now(),
+                        action: "profile-add",
+                        slug: slug.clone(),
+                        status: "ok",
+                        detail: pid.clone(),
+                    })
+                    if (json) {
+                        cli_out("${std.json.encode(updated.clone())}\n")
+                    } else {
+                        cli_out("Added profile ${pid} to ${slug}.\n")
+                    }
+                    return 0
+                }
+                .None => return cli_error("game not found: ${slug}"),
+            }
+        }
+        if (sub == "use") {
+            let pos = cli_positionals(args, 2, [])
+            if (pos.len() < 2) {
+                return cli_usage_error("profile use requires <slug> <id>")
+            }
+            let slug = pos[0].trim()
+            let pid = effective_profile_id(pos[1])
+            let games = list_games(cfg)
+            match cli_find_game(games, slug) {
+                .Some(game) => {
+                    if (cli_profile_index(game, pid) is .None) {
+                        return cli_error("profile not found: ${pid}")
+                    }
+                    let updated = set_active_profile(cfg, game, pid) catch {
+                        std.sys.IoError { .. } => return cli_error("failed to switch profile: ${pid}"),
+                    }
+                    append_activity(cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now(),
+                        action: "profile-use",
+                        slug: slug.clone(),
+                        status: "ok",
+                        detail: pid.clone(),
+                    })
+                    if (json) {
+                        cli_out("${std.json.encode(updated.clone())}\n")
+                    } else {
+                        cli_out("Active profile for ${slug}: ${effective_active_profile(updated)}\n")
+                    }
+                    return 0
+                }
+                .None => return cli_error("game not found: ${slug}"),
+            }
+        }
+        if (sub == "remove") {
+            let pos = cli_positionals(args, 2, [])
+            if (pos.len() < 2) {
+                return cli_usage_error("profile remove requires <slug> <id>")
+            }
+            let slug = pos[0].trim()
+            let pid = effective_profile_id(pos[1])
+            if (pid == "default") {
+                return cli_error("cannot remove the default profile")
+            }
+            let games = list_games(cfg)
+            match cli_find_game(games, slug) {
+                .Some(game) => {
+                    if (cli_profile_index(game, pid) is .None) {
+                        return cli_error("profile not found: ${pid}")
+                    }
+                    let updated = remove_game_profile(cfg, game, pid) catch {
+                        std.sys.IoError { .. } => return cli_error("failed to remove profile: ${pid}"),
+                    }
+                    append_activity(cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now(),
+                        action: "profile-remove",
+                        slug: slug.clone(),
+                        status: "ok",
+                        detail: pid.clone(),
+                    })
+                    if (json) {
+                        cli_out("${std.json.encode(updated.clone())}\n")
+                    } else {
+                        cli_out("Removed profile ${pid} from ${slug}.\n")
+                    }
+                    return 0
+                }
+                .None => return cli_error("game not found: ${slug}"),
+            }
+        }
+        return cli_usage_error("unknown profile command: ${sub}")
+    }
+
+    if (cmd == "art") {
+        let sub = first_positional(args, 1, []) ?? ""
+        if (sub != "fetch") {
+            return cli_usage_error("unknown art command: ${sub}")
+        }
+        let all = has_flag(args, "--all")
+        let force = has_flag(args, "--force")
+        let slug_opt = first_positional(args, 2, [])
+        if (!all && slug_opt.is_none()) {
+            return cli_usage_error("art fetch requires a game slug or --all")
+        }
+        if (all) {
+            let games = list_games(cfg)
+            if (games.len() == 0) {
+                cli_out("No games configured.\n")
+                return 0
+            }
+            let results: Vec<ArtFetchResult> = []
+            let any_fail = false
+            for i in 0..games.len() {
+                let game = games[i].clone()
+                let res = fetch_cover_for_game(cfg, home, game.clone(), force)
+                if (res.ok) {
+                    let saved = cli_apply_cover(cfg, game, res.clone())
+                    if (!saved) {
+                        any_fail = true
+                    } else {
+                        append_activity(cfg, ActivityEvent {
+                            timestamp: utc_timestamp_now(),
+                            action: "art",
+                            slug: res.slug.clone(),
+                            status: "ok",
+                            detail: res.source.clone(),
+                        })
+                    }
+                } else {
+                    any_fail = true
+                }
+                results.push(res)
+            }
+            if (json) {
+                cli_out("${std.json.encode(results.clone())}\n")
+            } else {
+                let text = ""
+                for i in 0..results.len() {
+                    text.push("${results[i].slug}: ${results[i].message}\n")
+                }
+                cli_out(text)
+            }
+            if (any_fail) { return 1 } else { return 0 }
+        }
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("art fetch requires a game slug or --all") }
+        let slug = slug_raw.trim()
+        let games = list_games(cfg)
+        match cli_find_game(games, slug) {
+            .Some(game) => {
+                let res = fetch_cover_for_game(cfg, home, game.clone(), force)
+                if (res.ok) {
+                    if (!cli_apply_cover(cfg, game, res.clone())) {
+                        return cli_error("failed to save cover for: ${slug}")
+                    }
+                    append_activity(cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now(),
+                        action: "art",
+                        slug: res.slug.clone(),
+                        status: "ok",
+                        detail: res.source.clone(),
+                    })
+                }
+                if (json) {
+                    cli_out("${std.json.encode(res.clone())}\n")
+                } else {
+                    cli_out("${res.slug}: ${res.message}\n")
+                }
+                if (res.ok) { return 0 } else { return 1 }
+            }
+            .None => return cli_error("game not found: ${slug}"),
+        }
+    }
+
     if (cmd == "sync") {
         let direction: SyncDirection = .Auto
         let dir_opt = parse_flag_value(args, "--direction")
@@ -492,7 +776,9 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
         }
         let dry_run = has_flag(args, "--dry-run")
         let all = has_flag(args, "--all")
-        let flags: Vec<str> = ["--direction"]
+        let profile_arg = parse_flag_value(args, "--profile") ?? ""
+        let profile_pid = profile_arg.trim()
+        let flags: Vec<str> = ["--direction", "--profile"]
         let slug_opt = first_positional(args, 1, flags)
         if (!all && slug_opt.is_none()) {
             return cli_usage_error("sync requires a game slug or --all")
@@ -506,7 +792,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
             let results: Vec<SyncResult> = []
             let any_fail = false
             for i in 0..games.len() {
-                let res = execute_sync(cfg, games[i], direction, dry_run)
+                let res = if (profile_pid.len() > 0) {
+                    execute_profile_sync(cfg, games[i], profile_pid, direction, dry_run)
+                } else {
+                    execute_sync(cfg, games[i], direction, dry_run)
+                }
                 if (!res.ok) {
                     any_fail = true
                 }
@@ -531,7 +821,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
         let games = list_games(cfg)
         match cli_find_game(games, slug) {
             .Some(game) => {
-                let res = execute_sync(cfg, game, direction, dry_run)
+                let res = if (profile_pid.len() > 0) {
+                    execute_profile_sync(cfg, game, profile_pid, direction, dry_run)
+                } else {
+                    execute_sync(cfg, game, direction, dry_run)
+                }
                 if (!dry_run) {
                     cli_refresh_registry(cfg)
                 }
@@ -547,17 +841,29 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
     }
 
     if (cmd == "snapshot") {
-        let flags: Vec<str> = ["--label"]
+        let flags: Vec<str> = ["--label", "--profile"]
         let slug_opt = first_positional(args, 1, flags)
         let .Some(slug_raw) = slug_opt else { return cli_usage_error("snapshot requires a game slug") }
         let slug = slug_raw.trim()
         let label = parse_flag_value(args, "--label") ?? ""
         let from_remote = has_flag(args, "--from-remote")
+        let profile_arg = parse_flag_value(args, "--profile") ?? ""
+        let profile_pid = profile_arg.trim()
         let games = list_games(cfg)
         match cli_find_game(games, slug) {
             .Some(game) => {
-                let info = create_snapshot(cfg, game, label, from_remote) catch {
-                    std.sys.IoError { .. } => return cli_error("snapshot failed for: ${slug}"),
+                let made = if (profile_pid.len() > 0) {
+                    try { Option.Some(create_profile_snapshot(cfg, game, profile_pid, label, from_remote)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                } else {
+                    try { Option.Some(create_snapshot(cfg, game, label, from_remote)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                }
+                let info = match made {
+                    .Some(v) => v,
+                    .None => return cli_error("snapshot failed for: ${slug}"),
                 }
                 append_activity(cfg, ActivityEvent {
                     timestamp: utc_timestamp_now(),
@@ -578,24 +884,34 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
     }
 
     if (cmd == "restore") {
-        let flags: Vec<str> = ["--snapshot"]
+        let flags: Vec<str> = ["--snapshot", "--profile"]
         let slug_opt = first_positional(args, 1, flags)
         let .Some(slug_raw) = slug_opt else { return cli_usage_error("restore requires a game slug") }
         let slug = slug_raw.trim()
         let dry_run = has_flag(args, "--dry-run")
         let snapshot_id = parse_flag_value(args, "--snapshot") ?? ""
+        let profile_arg = parse_flag_value(args, "--profile") ?? ""
+        let profile_pid = profile_arg.trim()
         let games = list_games(cfg)
         match cli_find_game(games, slug) {
             .Some(game) => {
                 let target_id = snapshot_id
                 if (target_id.is_empty()) {
-                    let snaps = list_snapshots(cfg, slug)
+                    let snaps = if (profile_pid.len() > 0) {
+                        list_profile_snapshots(cfg, slug, profile_pid)
+                    } else {
+                        list_snapshots(cfg, slug)
+                    }
                     if (snaps.len() == 0) {
                         return cli_error("no snapshots found for: ${slug}")
                     }
                     target_id = snaps[0].id.clone()
                 }
-                let res = restore_snapshot(cfg, game, target_id, dry_run)
+                let res = if (profile_pid.len() > 0) {
+                    restore_profile_snapshot(cfg, game, profile_pid, target_id, dry_run)
+                } else {
+                    restore_snapshot(cfg, game, target_id, dry_run)
+                }
                 if (json) {
                     cli_out("${std.json.encode(res.clone())}\n")
                 } else {

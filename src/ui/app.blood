@@ -34,6 +34,10 @@ pub struct UiState {
     pub manual_title: str = ""
     pub manual_slug: str = ""
     pub manual_path: str = ""
+    pub covers: Map<str, ui.ImageId> = Map.new()
+    pub covers_dirty: bool = true
+    pub profile_form_open: bool = false
+    pub profile_name: str = ""
 }
 
 /// Messages raised by the views.
@@ -62,6 +66,12 @@ pub enum UiMsg {
     AddManual
     RebuildRegistry
     CopySnippet
+    ToggleProfileForm
+    ProfileNameChanged(str)
+    CreateProfile(u64)
+    SelectProfile(u64, str)
+    RemoveProfile(u64, str)
+    FetchPosters
 }
 
 /// Side effect requested by `navigate`; performed inside `run_ui`'s provided host.
@@ -79,6 +89,10 @@ pub enum UiEffect {
     OpenPath(str)
     RebuildRegistry
     CopySnippet
+    SetProfile(u64, str)
+    AddProfile(u64, str, str)
+    RemoveProfile(u64, str)
+    FetchPosters
 }
 
 /// Pure state constructor before the first disk scan.
@@ -91,7 +105,7 @@ pub fn refresh_all(mut s: UiState) needs { std.sys.Fs } {
     let games = list_games(s.cfg)
     let statuses: Vec<GameStatus> = Vec.with_capacity(games.len())
     for i in 0..games.len() {
-        statuses.push(inspect_game_status(s.cfg, games[i]))
+        statuses.push(inspect_game_profile_status(s.cfg, games[i], effective_active_profile(games[i])))
     }
     s.games = move games
     s.statuses = move statuses
@@ -100,12 +114,23 @@ pub fn refresh_all(mut s: UiState) needs { std.sys.Fs } {
     s.candidates = discover_games(s.cfg, s.games.view_of())
     if s.selected is .Some(ix) {
         if ix < s.games.len() {
-            s.snapshots = list_snapshots(s.cfg, s.games[ix].slug)
+            s.snapshots = list_profile_snapshots(s.cfg, s.games[ix].slug, effective_active_profile(s.games[ix]))
         } else {
             s.selected = .None
             s.snapshots.clear()
         }
     }
+}
+
+/// Number of games currently showing uploaded poster artwork.
+pub fn cover_count(s: UiState) -> u64 {
+    s.covers.len()
+}
+
+/// Poster availability badge text for Library and Settings toolbars.
+pub fn poster_count_label(s: UiState) -> str {
+    let n = cover_count(s)
+    if n == 1u64 { "1 poster" } else { "${n} posters" }
 }
 
 pub fn game_status_kind(s: UiState, ix: u64) -> GameStatusKind {
@@ -250,6 +275,8 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
             s.tab = tab
             s.selected = .None
             s.snapshots.clear()
+            s.profile_form_open = false
+            s.profile_name = ""
             UiEffect.None
         }
         .Filter(filter) => {
@@ -264,6 +291,8 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
             if ix < s.games.len() {
                 s.selected = .Some(ix)
                 s.snapshots.clear()
+                s.profile_form_open = false
+                s.profile_name = ""
                 UiEffect.LoadSnapshots(ix)
             } else {
                 UiEffect.None
@@ -272,6 +301,8 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
         .CloseDetail => {
             s.selected = .None
             s.snapshots.clear()
+            s.profile_form_open = false
+            s.profile_name = ""
             UiEffect.None
         }
         .DismissToast => {
@@ -298,15 +329,16 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
             if ix >= s.games.len() {
                 return UiEffect.None
             }
-            if s.games[ix].live_paths.len() == 0u64 {
-                ui_set_toast(mut s, .Warn, "No live save path is configured for ${s.games[ix].title}.")
+            let game = game_for_profile(s.games[ix], effective_active_profile(s.games[ix]))
+            if game.live_paths.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "No live save path is configured for ${game.title}.")
                 return UiEffect.None
             }
-            UiEffect.OpenPath(s.games[ix].live_paths[0u64].path.clone())
+            UiEffect.OpenPath(game.live_paths[0u64].path.clone())
         }
         .OpenDrive(ix) => {
             if ix < s.games.len() {
-                UiEffect.OpenPath(game_dir(s.cfg, s.games[ix].slug))
+                UiEffect.OpenPath(profile_dir(s.cfg, s.games[ix].slug, effective_active_profile(s.games[ix])))
             } else {
                 UiEffect.None
             }
@@ -383,11 +415,86 @@ pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
                 UiEffect.None
             }
         }
+        .ToggleProfileForm => {
+            s.profile_form_open = !s.profile_form_open
+            if s.profile_form_open {
+                s.profile_name = ""
+            }
+            UiEffect.None
+        }
+        .ProfileNameChanged(text) => {
+            s.profile_name = move text
+            UiEffect.None
+        }
+        .SelectProfile(ix, pid) => {
+            if ix >= s.games.len() {
+                return UiEffect.None
+            }
+            let active = effective_active_profile(s.games[ix])
+            if pid == active {
+                return UiEffect.None
+            }
+            let profs = ensure_default_profiles(s.games[ix])
+            let found = false
+            for i in 0..profs.len() {
+                if profs[i].id == pid {
+                    found = true
+                }
+            }
+            if !found {
+                return UiEffect.None
+            }
+            s.snapshots.clear()
+            UiEffect.SetProfile(ix, move pid)
+        }
+        .CreateProfile(ix) => {
+            if ix >= s.games.len() {
+                return UiEffect.None
+            }
+            let name = s.profile_name.trim()
+            if name.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "Enter a profile name before creating.")
+                return UiEffect.None
+            }
+            let pid = slugify(name)
+            let profs = ensure_default_profiles(s.games[ix])
+            let exists = false
+            for i in 0..profs.len() {
+                if profs[i].id == pid {
+                    exists = true
+                }
+            }
+            if exists {
+                ui_set_toast(mut s, .Error, "A profile named ${name} already exists.")
+                return UiEffect.None
+            }
+            UiEffect.AddProfile(ix, pid, name.clone())
+        }
+        .RemoveProfile(ix, pid) => {
+            if ix >= s.games.len() {
+                return UiEffect.None
+            }
+            if is_default_profile(pid) {
+                return UiEffect.None
+            }
+            let profs = ensure_default_profiles(s.games[ix])
+            let found = false
+            for i in 0..profs.len() {
+                if profs[i].id == pid {
+                    found = true
+                }
+            }
+            if !found {
+                return UiEffect.None
+            }
+            UiEffect.RemoveProfile(ix, move pid)
+        }
+        .FetchPosters => UiEffect.FetchPosters
     }
 }
 
 /// Applies a side effect (disk, clock, process) and folds the result back into state.
-fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     match move effect {
         .None => {}
         .Refresh => {
@@ -401,12 +508,13 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
         }
         .LoadSnapshots(ix) => {
             if ix < s.games.len() {
-                s.snapshots = list_snapshots(s.cfg, s.games[ix].slug)
+                s.snapshots = list_profile_snapshots(s.cfg, s.games[ix].slug, effective_active_profile(s.games[ix]))
             }
         }
         .Sync(ix, dir) => {
             if ix < s.games.len() {
-                let res = execute_sync(s.cfg, s.games[ix], dir, false)
+                let pid = effective_active_profile(s.games[ix])
+                let res = execute_profile_sync(s.cfg, s.games[ix], pid, dir, false)
                 let tone: ToastTone = if res.ok {
                     if res.conflicts > 0u64 { .Warn } else { .Ok }
                 } else {
@@ -432,7 +540,8 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
                 if kind is .Synced || kind is .Archived {
                     continue
                 }
-                let res = execute_sync(s.cfg, s.games[i], .Auto, false)
+                let pid = effective_active_profile(s.games[i])
+                let res = execute_profile_sync(s.cfg, s.games[i], pid, .Auto, false)
                 if res.ok {
                     if res.conflicts > 0u64 { conflicts += 1 } else { updated += 1 }
                 } else {
@@ -453,7 +562,8 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
             if ix < s.games.len() {
                 let now = utc_timestamp_now()
                 let label = "manual ${now}"
-                let made = try { Option.Some(create_snapshot(s.cfg, s.games[ix], label, false)?) } catch {
+                let pid = effective_active_profile(s.games[ix])
+                let made = try { Option.Some(create_profile_snapshot(s.cfg, s.games[ix], pid, label, false)?) } catch {
                     std.sys.IoError { .. } => .None
                 }
                 match made {
@@ -477,7 +587,8 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
         .Restore(ix, six) => {
             if ix < s.games.len() && six < s.snapshots.len() {
                 let sid = s.snapshots[six].id.clone()
-                let res = restore_snapshot(s.cfg, s.games[ix], sid, false)
+                let pid = effective_active_profile(s.games[ix])
+                let res = restore_profile_snapshot(s.cfg, s.games[ix], pid, sid, false)
                 let tone: ToastTone = if res.ok { .Ok } else { .Error }
                 let message = if res.message.len() > 0u64 {
                     res.message.clone()
@@ -573,17 +684,115 @@ fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std
         }
         .CopySnippet => {
             if s.selected is .Some(ix) && ix < s.games.len() {
-                let live_path = if s.games[ix].live_paths.len() > 0u64 {
-                    s.games[ix].live_paths[0u64].path
+                let game = game_for_profile(s.games[ix], effective_active_profile(s.games[ix]))
+                let live_path = if game.live_paths.len() > 0u64 {
+                    game.live_paths[0u64].path
                 } else {
                     ""
                 }
-                let snippet = onboarding_snippet(s.games[ix], live_path)
+                let snippet = onboarding_snippet(game, live_path)
                 if ui_copy_to_clipboard(snippet) {
                     ui_set_toast(mut s, .Ok, "Agent onboarding snippet copied to clipboard.")
                 } else {
                     ui_set_toast(mut s, .Warn, "No clipboard tool found (tried wl-copy, xclip, xsel).")
                 }
+            }
+        }
+        .SetProfile(ix, pid) => {
+            if ix < s.games.len() {
+                let title = s.games[ix].title.clone()
+                let switched = try { Option.Some(set_active_profile(s.cfg, s.games[ix], pid)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match switched {
+                    .Some(g) => {
+                        let pname = profile_name_for(g, pid)
+                        refresh_all(mut s)
+                        ui_set_toast(mut s, .Ok, "Switched ${title} to ${pname} profile.")
+                    }
+                    .None => ui_set_toast(mut s, .Error, "Could not switch profile for ${title}.")
+                }
+            }
+        }
+        .AddProfile(ix, pid, name) => {
+            if ix < s.games.len() {
+                let title = s.games[ix].title.clone()
+                let base = game_for_profile(s.games[ix], effective_active_profile(s.games[ix]))
+                let live_paths = base.live_paths.clone()
+                let created = try { Option.Some(add_game_profile(s.cfg, s.games[ix], pid, name, live_paths, "")?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match created {
+                    .Some(g) => {
+                        let activated = try { Option.Some(set_active_profile(s.cfg, g, pid)?) } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        let ok = activated is .Some(_)
+                        if ok {
+                            let detail = "created profile ${pid} (${name})"
+                            append_activity(s.cfg, ActivityEvent {
+                                timestamp: utc_timestamp_now()
+                                action: "profile"
+                                slug: s.games[ix].slug.clone()
+                                status: "ok"
+                                detail: detail.clone()
+                            })
+                        }
+                        refresh_all(mut s)
+                        if ok {
+                            s.profile_form_open = false
+                            s.profile_name = ""
+                            ui_set_toast(mut s, .Ok, "Created profile ${name} for ${title}.")
+                        } else {
+                            ui_set_toast(mut s, .Warn, "Created profile ${name}, but could not activate it.")
+                        }
+                    }
+                    .None => ui_set_toast(mut s, .Error, "Could not create profile ${name} for ${title}.")
+                }
+            }
+        }
+        .RemoveProfile(ix, pid) => {
+            if ix < s.games.len() {
+                let title = s.games[ix].title.clone()
+                let removed = try { Option.Some(remove_game_profile(s.cfg, s.games[ix], pid)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match removed {
+                    .Some(_) => {
+                        let detail = "removed profile ${pid}"
+                        append_activity(s.cfg, ActivityEvent {
+                            timestamp: utc_timestamp_now()
+                            action: "profile"
+                            slug: s.games[ix].slug.clone()
+                            status: "ok"
+                            detail: detail.clone()
+                        })
+                        refresh_all(mut s)
+                        ui_set_toast(mut s, .Ok, "Removed profile from ${title}.")
+                    }
+                    .None => ui_set_toast(mut s, .Error, "Could not remove profile from ${title}.")
+                }
+            }
+        }
+        .FetchPosters => {
+            let home = home_dir()
+            let ready: u64 = 0
+            let missed: u64 = 0
+            for i in 0..s.games.len() {
+                let res = fetch_cover_for_game(s.cfg, home, s.games[i], false)
+                if res.ok {
+                    ready += 1
+                } else {
+                    missed += 1
+                }
+            }
+            s.covers_dirty = true
+            if s.games.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "No games in the vault to fetch posters for.")
+            } else if ready > 0u64 {
+                ui_set_toast(mut s, .Ok, "Posters ready for ${ready} games.")
+            } else {
+                ui_set_toast(mut s, .Warn, "Could not fetch posters (${missed} missed). Check cover URLs or network.")
             }
         }
     }
@@ -1077,6 +1286,9 @@ fn ui_draw_library(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
             v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                 ui_heading(mut v, "Library", "${total} games in vault · ${synced} synced")
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    ui_pill(mut v, "poster_count", poster_count_label(s), ui.Color.over_srgb(p.surface, p.modified, 0.18), p.modified)
+                    let fetch_st = ui_btn_secondary(mut v)
+                    v.button_styled("fetch_posters", "Fetch Posters", fetch_st, UiMsg.FetchPosters)
                     let scan_st = ui_btn_secondary(mut v)
                     v.button_styled("scan", "Scan", scan_st, UiMsg.Scan)
                     let sync_st = ui_btn_primary(mut v)
@@ -1156,10 +1368,18 @@ fn ui_game_card(s: UiState, p: Palette, game_idx: u64, card_w: f32, slot_ix: u64
         v.on_click(UiMsg.OpenGame(game_idx))
         v.describe_click_label("Open details for ${game.title}")
         let cov_w = if card_w > 40.0 { card_w } else { 320.0 }
+        let cover_id = match s.covers.lookup(game.slug) {
+            .Some(id) => id
+            .None => ui.ImageId.none()
+        }
+        let has_cover = !cover_id.is_none()
         v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: 148.0 } }, |mut v| {
             v.canvas_static("art", ui.Size { w: cov_w, h: 148.0 }, |mut c| {
                 cover_paint(cover_hash(game.slug), cov_w, 148.0, mut c)
             })
+            if has_cover {
+                v.image_styled("poster", ui.Size { w: cov_w, h: 148.0 }, cover_id, ui.StyleId.none())
+            }
             let scrim_st = v.style(ui.Style {
                 gradient: .Some(ui.Gradient {
                     from: ui.Color.srgb(18u8, 20u8, 26u8, 0.0)
@@ -1169,15 +1389,24 @@ fn ui_game_card(s: UiState, p: Palette, game_idx: u64, card_w: f32, slot_ix: u64
             })
             v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
             let pad_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
-            v.row("cover_top", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, style: pad_st }, |mut v| {
+            v.row("cover_top", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .Start, style: pad_st }, |mut v| {
+                if game.profiles.len() > 1u64 {
+                    ui_pill(mut v, "profiles", profile_badge_for(game), p.canvas.with_alpha(0.72), p.text)
+                } else {
+                    v.spacer("cover_top_left", .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 })
+                }
                 ui_platform_pill_glass(mut v, "platform", game.platform)
             })
             v.row("cover_bottom", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .End, style: pad_st }, |mut v| {
-                let mono_st = v.style(ui.Style {
-                    font: ui.Font.sized(38.0, ui.FACE_BOLD)
-                    color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
-                })
-                v.text("mono", monogram_for(game.title), mono_st)
+                if has_cover {
+                    v.spacer("mono_spacer", .Fill, .Fixed { pt: 1.0 })
+                } else {
+                    let mono_st = v.style(ui.Style {
+                        font: ui.Font.sized(38.0, ui.FACE_BOLD)
+                        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+                    })
+                    v.text("mono", monogram_for(game.title), mono_st)
+                }
                 ui_status_pill(mut v, "status", kind)
             })
         })
@@ -1292,7 +1521,11 @@ fn ui_attention_card(s: UiState, p: Palette, game_idx: u64, slot_ix: u64, mut v:
 // ---------------------------------------------------------------------------
 
 fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) {
-    let game = s.games[game_idx]
+    let raw_game = s.games[game_idx]
+    let active_pid = effective_active_profile(raw_game)
+    let game = game_for_profile(raw_game, active_pid)
+    let profs = ensure_default_profiles(raw_game)
+    let active_name = profile_name_for(raw_game, active_pid)
     let kind = game_status_kind(s, game_idx)
     let top_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 16.0, right: CONTENT_PAD, bottom: 12.0 } })
     v.col("detail_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
@@ -1318,10 +1551,29 @@ fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) 
                 border_w: 1.0
                 border: .Some(p.border)
             })
+            let hero_cover = match s.covers.lookup(game.slug) {
+                .Some(id) => id
+                .None => ui.ImageId.none()
+            }
+            let has_hero_cover = !hero_cover.is_none()
             v.stack("hero", ui.Box { w: .Fill, h: .Fixed { pt: 190.0 }, style: hero_st }, |mut v| {
                 v.canvas_static("hero_art", ui.Size { w: hero_w, h: 190.0 }, |mut c| {
                     cover_paint(cover_hash(game.slug) ^ 0x9e3779b9u64, hero_w, 190.0, mut c)
                 })
+                if has_hero_cover {
+                    let poster_w = 190.0 * (480.0 / 222.0)
+                    v.row("hero_photo_row", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start }, |mut v| {
+                        v.image_styled("hero_poster", ui.Size { w: poster_w, h: 190.0 }, hero_cover, ui.StyleId.none())
+                    })
+                    let side_st = v.style(ui.Style {
+                        gradient: .Some(ui.Gradient {
+                            from: p.canvas.with_alpha(0.94)
+                            to: p.canvas.with_alpha(0.0)
+                            vertical: false
+                        })
+                    })
+                    v.rect("hero_side_scrim", ui.Box { w: .Fill, h: .Fill, style: side_st })
+                }
                 let scrim_st = v.style(ui.Style {
                     gradient: .Some(ui.Gradient {
                         from: ui.Color.srgb(18u8, 20u8, 26u8, 0.10)
@@ -1339,20 +1591,24 @@ fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) 
                         v.row("hero_pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                             ui_platform_pill_glass(mut v, "platform", game.platform)
                             ui_pill(mut v, "mode", mode_label(game.mode), p.canvas.with_alpha(0.72), p.text_secondary)
+                            ui_pill(mut v, "profile", "Profile: ${active_name}", p.accent_pressed.with_alpha(0.85), p.text)
                         })
                         let title_st = ui_tstyle(mut v, 30.0, ui.FACE_BOLD, p.text)
                         v.text_box("title", game.title, .Fill, .Hug, title_st)
                         let meta_st = ui_mono_style(mut v, 11.5, p.text_secondary)
                         v.text("slug", game.slug, meta_st)
                     })
-                    let mono_st = v.style(ui.Style {
-                        font: ui.Font.sized(72.0, ui.FACE_BOLD)
-                        color: .Some(p.text.with_alpha(0.18))
-                    })
-                    v.text("mono", monogram_for(game.title), mono_st)
-                    v.decorative()
+                    if !has_hero_cover {
+                        let mono_st = v.style(ui.Style {
+                            font: ui.Font.sized(72.0, ui.FACE_BOLD)
+                            color: .Some(p.text.with_alpha(0.18))
+                        })
+                        v.text("mono", monogram_for(game.title), mono_st)
+                        v.decorative()
+                    }
                 })
             })
+            ui_profile_bar(s, game_idx, profs, active_pid, active_name, p, mut v)
             // Primary actions
             v.row("detail_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 let sync_st = ui_btn_primary(mut v)
@@ -1375,14 +1631,73 @@ fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) 
             }
             // Two columns: Locations | Snapshots + Archives
             v.row("detail_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }, |mut v| {
-                ui_locations_card(s, game, p, mut v)
+                ui_locations_card(s, game, active_name, p, mut v)
                 v.col("saves_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
-                    ui_snapshots_card(s, game_idx, p, mut v)
-                    ui_detail_archives_card(s, game, p, mut v)
+                    ui_snapshots_card(s, game_idx, active_name, p, mut v)
+                    ui_detail_archives_card(s, game, active_name, p, mut v)
                 })
             })
             ui_onboarding_card(game, p, mut v)
         })
+    })
+}
+
+fn ui_profile_bar(s: UiState, game_idx: u64, profs: Vec<SaveProfile>, active_pid: str, active_name: str, p: Palette, mut v: ui.View<UiMsg>) {
+    v.col("profiles_section", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        v.row("profiles_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let lbl_st = ui_tstyle(mut v, 10.5, ui.FACE_SEMIBOLD, p.muted)
+            v.text("profiles_label", "PROFILES", lbl_st)
+            for i in 0..profs.len() {
+                let prof = profs[i]
+                let active = prof.id == active_pid
+                let st = if active { ui_chip_active_style(mut v) } else { ui_chip_idle_style(mut v) }
+                let label = if prof.name.len() > 0u64 { prof.name } else { prof.id }
+                let key = "profile_${prof.id}"
+                v.button_styled(key, label, st, UiMsg.SelectProfile(game_idx, prof.id.clone()))
+                v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+            v.spacer("profiles_push", .Fill, .Fixed { pt: 1.0 })
+            let active_st = ui_tstyle(mut v, 11.0, ui.FACE_MEDIUM, p.text_secondary)
+            v.text("active_profile_hint", "Active: ${active_name}", active_st)
+            let toggle_label = if s.profile_form_open { "Cancel" } else { "+ New Profile" }
+            let toggle_st = ui_btn_sm_secondary(mut v)
+            v.button_styled("new_profile_toggle", toggle_label, toggle_st, UiMsg.ToggleProfileForm)
+            if !is_default_profile(active_pid) {
+                let rm_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.over_srgb(p.surface, p.conflict, 0.10))
+                    hover_bg: .Some(ui.Color.over_srgb(p.surface, p.conflict, 0.22))
+                    pressed_bg: .Some(ui.Color.over_srgb(p.surface, p.conflict, 0.30))
+                    color: .Some(p.conflict)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    border_w: 1.0
+                    border: .Some(ui.Color.over_srgb(p.border, p.conflict, 0.45))
+                    hover_border: .Some(p.conflict)
+                    pad: ui.Insets.xy(10.0, 5.0)
+                    radius: 7.0
+                })
+                v.button_styled("remove_profile", "Remove Profile", rm_st, UiMsg.RemoveProfile(game_idx, active_pid.clone()))
+            }
+        })
+        if s.profile_form_open {
+            let form_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border)
+                radius: 10.0
+                pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 }
+            })
+            v.row("new_profile_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End, style: form_st }, |mut v| {
+                v.col("profile_name_col", ui.Box { w: .Fixed { pt: 280.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                    ui_field_label(mut v, "Profile Name", p)
+                    let spec = ui_field_spec_fixed(mut v, 280.0)
+                    v.field("profile_name", "e.g. New Playthrough", s.profile_name, spec) { move text => UiMsg.ProfileNameChanged(move text) }
+                })
+                let create_st = ui_btn_primary(mut v)
+                v.button_styled("create_profile", "Create", create_st, UiMsg.CreateProfile(game_idx))
+                let hint_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+                v.text_box("profile_hint", "Copies this game's live save paths into a separate Drive folder.", .Fill, .Hug, hint_st)
+            })
+        }
     })
 }
 
@@ -1436,10 +1751,14 @@ fn ui_warn_callout(title: str, message: str, action_label: str, move action: UiM
     })
 }
 
-fn ui_locations_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) {
+fn ui_locations_card(s: UiState, game: Game, active_name: str, p: Palette, mut v: ui.View<UiMsg>) {
     let card_st = ui_card_style(mut v, p)
     v.col("locations_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
-        ui_section_title(mut v, "Locations", p)
+        v.row("locations_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui_section_title(mut v, "Locations", p)
+            v.spacer("loc_push", .Fill, .Fixed { pt: 1.0 })
+            ui_pill(mut v, "profile_tag", active_name, ui.Color.over_srgb(p.card, p.accent, 0.18), p.accent_hover)
+        })
         ui_mini_label(mut v, "LIVE SAVE PATHS", p)
         if game.live_paths.len() == 0u64 {
             let none_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.muted)
@@ -1465,7 +1784,7 @@ fn ui_locations_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) 
         v.rect("loc_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         ui_mini_label(mut v, "DRIVE FOLDER", p)
         let drive_st = ui_mono_style(mut v, 11.0, p.text_secondary)
-        v.text_box("drive_path", game_dir(s.cfg, game.slug), .Fill, .Hug, drive_st)
+        v.text_box("drive_path", profile_dir(s.cfg, game.slug, effective_active_profile(game)), .Fill, .Hug, drive_st)
         v.row("loc_buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             if game.prefix.len() > 0u64 {
                 let pre_st = ui_tstyle(mut v, 11.5, ui.FACE_REGULAR, p.muted)
@@ -1477,11 +1796,12 @@ fn ui_locations_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) 
     })
 }
 
-fn ui_snapshots_card(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) {
+fn ui_snapshots_card(s: UiState, game_idx: u64, active_name: str, p: Palette, mut v: ui.View<UiMsg>) {
     let card_st = ui_card_style(mut v, p)
     v.col("snapshots_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
         v.row("snap_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             ui_section_title(mut v, "Snapshots", p)
+            ui_pill(mut v, "snap_profile", active_name, ui.Color.over_srgb(p.card, p.accent, 0.18), p.accent_hover)
             v.spacer("snap_push", .Fill, .Fixed { pt: 1.0 })
             let count_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.muted)
             v.text("snap_count", "${s.snapshots.len()} saved", count_st)
@@ -1537,12 +1857,13 @@ fn ui_archive_row(entry: ArchiveEntry, game: Game, archive_dir: str, slot_ix: u6
     })
 }
 
-fn ui_detail_archives_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) {
-    let archive_dir = game_archive_dir(s.cfg, game.slug)
+fn ui_detail_archives_card(s: UiState, game: Game, active_name: str, p: Palette, mut v: ui.View<UiMsg>) {
+    let archive_dir = profile_archive_dir(s.cfg, game.slug, effective_active_profile(game))
     let card_st = ui_card_style(mut v, p)
     v.col("archives_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
         v.row("arc_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             ui_section_title(mut v, "Archives", p)
+            ui_pill(mut v, "arc_profile", active_name, ui.Color.over_srgb(p.card, p.accent, 0.18), p.accent_hover)
             v.spacer("arc_push", .Fill, .Fixed { pt: 1.0 })
             let count_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.muted)
             v.text("arc_count", "${game.archives.len()} archived", count_st)
@@ -1922,6 +2243,9 @@ fn ui_draw_settings(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
             v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
                 ui_heading(mut v, "Settings", "Vault locations, Drive mount, and maintenance")
                 v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    ui_pill(mut v, "poster_count", poster_count_label(s), ui.Color.over_srgb(p.surface, p.modified, 0.18), p.modified)
+                    let fetch_st = ui_btn_secondary(mut v)
+                    v.button_styled("fetch_posters", "Fetch Posters", fetch_st, UiMsg.FetchPosters)
                     let refresh_st = ui_btn_secondary(mut v)
                     v.button_styled("refresh", "Refresh Library", refresh_st, UiMsg.Refresh)
                 })
@@ -2120,6 +2444,10 @@ pub fn demo_state() -> UiState {
         manual_title: ""
         manual_slug: ""
         manual_path: ""
+        covers: Map.new()
+        covers_dirty: false
+        profile_form_open: false
+        profile_name: ""
     }
 }
 
@@ -2177,14 +2505,103 @@ pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
     })
 }
 
+priv const UI_COVER_W: u64 = 480u64
+priv const UI_COVER_H: u64 = 222u64
+
+fn ui_upload_covers(mut s: UiState, mut r: ui.app.Runner<ui.app.Main, UiMsg>) needs { std.sys.Fs, std.sys.Env, ui.WindowHost } {
+    let home = home_dir()
+    for i in 0..s.games.len() {
+        let game = s.games[i]
+        let path_opt = resolve_cover_path(s.cfg, home, game)
+        if path_opt is .Some(path) {
+            let loaded = load_cover_rgba(path, UI_COVER_W.to_u32(), UI_COVER_H.to_u32())
+            if loaded is .Some(pix) {
+                let w = pix.width
+                let h = pix.height
+                if w > 0u64 && h > 0u64 {
+                    let rgba = pix.rgba
+                    let old = match s.covers.lookup(game.slug) {
+                        .Some(id) => id
+                        .None => ui.ImageId.none()
+                    }
+                    let uploaded = old
+                    let ok = r.with_window(ui.app.MAIN, |mut sh| {
+                        if old.is_none() {
+                            uploaded = sh.upload_image(rgba.view_of(), w, h)
+                        } else {
+                            uploaded = sh.replace_image(old, rgba.view_of(), w, h)
+                        }
+                    })
+                    if ok && !uploaded.is_none() {
+                        s.covers.insert(game.slug.clone(), uploaded)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Opens the Bonfire native dark desktop window (1280 x 800) and runs until closed.
 /// Returns `0` on clean exit, `2` if the window could not be opened.
 pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
     let cfg = load_config(home_dir())
     let st = ui_new_state(cfg)
     refresh_all(mut st)
-    ui.app.run("Bonfire", 1280.0, 800.0, move st, draw_app, |mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>| {
-        let effect = navigate(mut s, move msg)
-        perform_effect(mut s, move effect)
-    })
+    let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+    defer r.close()
+    let s = move st
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Bonfire", 1280.0, 800.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    if s.covers_dirty {
+                        ui_upload_covers(mut s, mut r)
+                        s.covers_dirty = false
+                    }
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_app(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    let effect = navigate(mut s, move msg)
+                    perform_effect(mut s, move effect)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
 }

@@ -397,6 +397,15 @@ test "CLI arg helpers parse flags values positions and enums" {
     assert first_positional(["status", "--json", "game"], 1, empty_flags) == .Some("game")
     assert first_positional(["list", "--json"], 1, empty_flags).is_none()
 
+    let profile_args: Vec<str> = ["status", "--profile", "new-playthrough", "demo"]
+    assert parse_flag_value(profile_args, "--profile") == .Some("new-playthrough")
+    assert first_positional(profile_args, 1, ["--profile"]) == .Some("demo")
+    assert first_positional(["status", "demo", "--profile", "new-playthrough"], 1, ["--profile"]) == .Some("demo")
+    assert first_positional(["sync", "--profile", "new-playthrough", "demo"], 1, ["--direction", "--profile"]) == .Some("demo")
+    assert first_positional(["snapshot", "--profile=new", "demo"], 1, ["--label", "--profile"]) == .Some("demo")
+    assert first_positional(["restore", "--profile", "new", "--snapshot", "s1", "demo"], 1, ["--snapshot", "--profile"]) == .Some("demo")
+    assert parse_flag_value(["profile", "add", "demo", "--profile=new"], "--profile") == .Some("new")
+
     assert parse_platform("Heroic") == .Some(.Heroic)
     assert parse_platform("steam") == .Some(.Steam)
     assert parse_platform("linux") == .Some(.LinuxNative)
@@ -470,5 +479,120 @@ test "run_cli handles add list status sync snapshot restore registry config migr
         assert run_cli([]) == 2
         assert run_cli(["remove", "demo"]) == 0
         assert run_cli(["status", "demo"]) == 1
+    }
+}
+
+test "run_cli profile subcommands --profile flags and art fetch" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Tty.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let td = std.r#test.TempDir.with_prefix("svp-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        std.sys.Env.Test.set("HOME", home)
+        let cfg = dct_cfg(home)
+        save_config(home, cfg)?
+        dct_write("${home}/live-default/slot1.sav", "default-save-1")?
+        dct_write("${home}/live-default/slot2.sav", "default-save-2")?
+        dct_write("${home}/live-new/slot1.sav", "new-save-1")?
+        assert run_cli(["add", "--slug", "rdr2", "--title", "Red Dead Redemption 2", "--live-path", "${home}/live-default", "--platform", "linux"]) == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["profile", "list", "rdr2", "--json"]) == 0
+        let list0 = std.sys.Stdio.Capture.stdout_text()?
+        assert list0.contains("\"id\":\"default\"")
+        assert !list0.contains("new-playthrough")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["profile", "add", "rdr2", "--id", "new-playthrough", "--name", "New Playthrough", "--live-path", "${home}/live-new", "--notes", "second run", "--json"]) == 0
+        let added = std.sys.Stdio.Capture.stdout_text()?
+        assert added.contains("\"id\":\"new-playthrough\"")
+        assert added.contains("\"name\":\"New Playthrough\"")
+        assert added.contains("\"notes\":\"second run\"")
+        assert std.sys.Fs.exists(profile_latest_dir(cfg, "rdr2", "new-playthrough"))?
+        assert run_cli(["profile", "add", "rdr2", "--id", "missing-name"]) == 2
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["profile", "list", "rdr2"]) == 0
+        let list_text = std.sys.Stdio.Capture.stdout_text()?
+        assert list_text.contains("default\tDefault")
+        assert list_text.contains("new-playthrough\tNew Playthrough")
+        assert list_text.contains("[active]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["profile", "use", "rdr2", "new-playthrough", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"active_profile\":\"new-playthrough\"")
+        assert load_game(cfg, "rdr2")?.active_profile == "new-playthrough"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["status", "rdr2", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"local_files\":1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["status", "rdr2", "--profile", "default", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"local_files\":2")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["status", "--profile", "default", "rdr2", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"local_files\":2")
+
+        assert run_cli(["sync", "rdr2", "--profile", "default", "--direction", "push", "--json"]) == 0
+        assert std.sys.Fs.exists("${game_latest_dir(cfg, "rdr2")}/slot1.sav")?
+        assert std.sys.Fs.exists("${game_latest_dir(cfg, "rdr2")}/slot2.sav")?
+        assert std.sys.Fs.read_text("${game_latest_dir(cfg, "rdr2")}/slot1.sav")? == "default-save-1"
+        assert !std.sys.Fs.exists("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/slot1.sav")?
+        assert run_cli(["sync", "rdr2", "--direction", "push", "--json"]) == 0
+        assert std.sys.Fs.read_text("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/slot1.sav")? == "new-save-1"
+
+        assert list_profile_snapshots(cfg, "rdr2", "default").len() == 1
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["snapshot", "rdr2", "--profile", "default", "--label", "def", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"label\":\"def\"")
+        assert list_profile_snapshots(cfg, "rdr2", "default").len() == 2
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 1
+        assert run_cli(["snapshot", "rdr2", "--profile", "new-playthrough", "--label", "new-snap", "--json"]) == 0
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["restore", "rdr2", "--profile", "default", "--dry-run", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"dry_run\":true")
+
+        assert run_cli(["profile", "remove", "rdr2", "default"]) != 0
+        assert run_cli(["profile", "remove", "rdr2", "new-playthrough", "--json"]) == 0
+        let after_remove = load_game(cfg, "rdr2")?
+        assert after_remove.active_profile == "default"
+        assert after_remove.profiles.len() == 1
+        assert after_remove.profiles[0].id == "default"
+        assert std.sys.Fs.exists("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/slot1.sav")?
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 2
+        assert run_cli(["profile", "use", "rdr2", "missing"]) != 0
+        assert run_cli(["profile", "bogus"]) == 2
+
+        assert run_cli(["art", "bogus"]) == 2
+        assert run_cli(["art", "fetch"]) == 2
+        assert run_cli(["art", "fetch", "nope"]) == 1
+        dct_write("${home}/.cache/bonfire/covers/rdr2.jpg", "fake-cover-bytes")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["art", "fetch", "rdr2", "--json"]) == 0
+        let art_out = std.sys.Stdio.Capture.stdout_text()?
+        assert art_out.contains("\"source\":\"cached\"")
+        assert art_out.contains("\"ok\":true")
+        let covered = load_game(cfg, "rdr2")?
+        assert covered.cover_path.ends_with("rdr2.jpg")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["art", "fetch", "--all", "--json"]) == 0
+        let all_art = std.sys.Stdio.Capture.stdout_text()?
+        assert all_art.contains("\"slug\":\"rdr2\"")
+        assert all_art.contains("\"ok\":true")
     }
 }

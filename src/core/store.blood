@@ -65,6 +65,13 @@ pub fn ensure_game_dirs(cfg: Config, slug: str) needs { std.sys.Fs } fails { std
     std.sys.Fs.make_dir_all(game_archive_dir(cfg, slug))?
 }
 
+pub fn ensure_profile_dirs(cfg: Config, slug: str, profile_id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(profile_dir(cfg, slug, profile_id))?
+    std.sys.Fs.make_dir_all(profile_latest_dir(cfg, slug, profile_id))?
+    std.sys.Fs.make_dir_all(profile_snapshots_dir(cfg, slug, profile_id))?
+    std.sys.Fs.make_dir_all(profile_archive_dir(cfg, slug, profile_id))?
+}
+
 pub fn load_game(cfg: Config, slug: str) -> Game needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(game_manifest_path(cfg, slug))?
     std.json.decode<Game>(text)?
@@ -75,6 +82,82 @@ pub fn save_game(cfg: Config, game: Game) needs { std.sys.Fs } fails { std.sys.I
     let text = std.json.encode(game)
     let bytes = std.bytes.of_str(text)
     std.sys.Fs.write_atomic(game_manifest_path(cfg, game.slug), bytes.view_of())?
+}
+
+pub fn add_game_profile(cfg: Config, game: Game, profile_id: str, name: str, live_paths: Vec<LivePathSpec>, notes: str) -> Game needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
+    let display_name = name.trim()
+    let resolved_name = if (display_name.is_empty()) { pid.clone() } else { display_name.clone() }
+    let updated = game.clone()
+    let existing = ensure_default_profiles(game)
+    let out: Vec<SaveProfile> = []
+    let found = false
+    for i in 0..existing.len() {
+        let p = existing[i].clone()
+        if (p.id == pid) {
+            p.name = resolved_name.clone()
+            p.notes = notes.clone()
+            let paths: Vec<LivePathSpec> = []
+            for j in 0..live_paths.len() {
+                paths.push(live_paths[j].clone())
+            }
+            p.live_paths = paths
+            found = true
+        }
+        out.push(move p)
+    }
+    if (!found) {
+        let paths: Vec<LivePathSpec> = []
+        for j in 0..live_paths.len() {
+            paths.push(live_paths[j].clone())
+        }
+        out.push(SaveProfile {
+            id: pid.clone(),
+            name: resolved_name,
+            live_paths: paths,
+            notes: notes.clone(),
+            archives: [],
+            last_synced_at: "",
+            last_sync_note: "",
+        })
+    }
+    updated.profiles = out
+    ensure_game_dirs(cfg, updated.slug)?
+    ensure_profile_dirs(cfg, updated.slug, pid)?
+    save_game(cfg, updated)?
+    updated
+}
+
+pub fn set_active_profile(cfg: Config, game: Game, profile_id: str) -> Game needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
+    let updated = game.clone()
+    updated.profiles = ensure_default_profiles(game)
+    updated.active_profile = pid.clone()
+    ensure_game_dirs(cfg, updated.slug)?
+    ensure_profile_dirs(cfg, updated.slug, pid)?
+    save_game(cfg, updated)?
+    updated
+}
+
+pub fn remove_game_profile(cfg: Config, game: Game, profile_id: str) -> Game needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pid = effective_profile_id(profile_id)
+    if (pid == "default") {
+        return game.clone()
+    }
+    let updated = game.clone()
+    let existing = ensure_default_profiles(game)
+    let out: Vec<SaveProfile> = []
+    for i in 0..existing.len() {
+        if (existing[i].id != pid) {
+            out.push(existing[i].clone())
+        }
+    }
+    updated.profiles = out
+    if (effective_active_profile(game) == pid) {
+        updated.active_profile = "default"
+    }
+    save_game(cfg, updated)?
+    updated
 }
 
 priv fn sv_try_load_game(cfg: Config, slug: str) -> Option<Game> needs { std.sys.Fs } {
@@ -177,6 +260,21 @@ pub fn save_state(cfg: Config, state: SyncState) needs { std.sys.Fs } fails { st
     let text = std.json.encode(state)
     let bytes = std.bytes.of_str(text)
     std.sys.Fs.write_atomic(game_state_path(cfg, state.slug), bytes.view_of())?
+}
+
+pub fn load_state_for_profile(cfg: Config, slug: str, profile_id: str) -> Option<SyncState> needs { std.sys.Fs } {
+    let path = profile_state_path(cfg, slug, profile_id)
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let state = std.json.decode<SyncState>(text) catch { _ => return .None }
+    .Some(state)
+}
+
+pub fn save_state_for_profile(cfg: Config, profile_id: str, state: SyncState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = profile_dir(cfg, state.slug, profile_id)
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(state)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(profile_state_path(cfg, state.slug, profile_id), bytes.view_of())?
 }
 
 pub fn rebuild_registry(cfg: Config) -> Registry needs { std.sys.Fs } fails { std.sys.IoError } {

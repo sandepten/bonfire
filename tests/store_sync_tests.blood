@@ -467,3 +467,236 @@ test "activity log caps to latest 200" {
         assert events[199].detail == "204"
     }
 }
+
+test "profile dirs per-profile state and add use remove lifecycle" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sv-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let cfg = svt_cfg(root)
+        let live_default = "${root}/live/default"
+        let live_new = "${root}/live/new"
+        let game = svt_single_game("rdr2", "Red Dead Redemption 2", live_default)
+        save_game(cfg, game)?
+        ensure_profile_dirs(cfg, "rdr2", "default")?
+        ensure_profile_dirs(cfg, "rdr2", "new-playthrough")?
+        assert std.sys.Fs.exists(profile_latest_dir(cfg, "rdr2", "default"))?
+        assert std.sys.Fs.exists(profile_archive_dir(cfg, "rdr2", "new-playthrough"))?
+        assert profile_latest_dir(cfg, "rdr2", "new-playthrough") == "${game_dir(cfg, "rdr2")}/profiles/new-playthrough/latest"
+
+        let new_paths: Vec<LivePathSpec> = [LivePathSpec { path: live_new.clone(), label: "saves", subpath: "" }]
+        let with_profile = add_game_profile(cfg, game, "new-playthrough", "New Playthrough", new_paths, "chapter 2")?
+        assert with_profile.profiles.len() == 2
+        assert with_profile.profiles[0].id == "default"
+        assert with_profile.profiles[0].live_paths.len() == 1
+        assert with_profile.profiles[0].live_paths[0].path == live_default
+        assert with_profile.profiles[1].id == "new-playthrough"
+        assert with_profile.profiles[1].name == "New Playthrough"
+        assert with_profile.profiles[1].notes == "chapter 2"
+        assert with_profile.profiles[1].live_paths[0].path == live_new
+        assert effective_active_profile(with_profile) == "default"
+        let reloaded = load_game(cfg, "rdr2")?
+        assert reloaded.profiles.len() == 2
+        assert std.sys.Fs.exists(profile_latest_dir(cfg, "rdr2", "new-playthrough"))?
+
+        save_state_for_profile(cfg, "new-playthrough", SyncState {
+            slug: "rdr2",
+            synced_at: "2026-02-01T00-00-00Z",
+            files: [svt_rec("new.dat", "newhash", 5)],
+        })?
+        save_state(cfg, SyncState {
+            slug: "rdr2",
+            synced_at: "2026-01-01T00-00-00Z",
+            files: [svt_rec("default.dat", "defhash", 7)],
+        })?
+        let def_state = load_state_for_profile(cfg, "rdr2", "default")
+        if (def_state is .Some(st)) {
+            assert st.synced_at == "2026-01-01T00-00-00Z"
+            assert st.files.len() == 1
+            assert st.files[0].rel_path == "default.dat"
+        } else {
+            assert false
+        }
+        let new_state = load_state_for_profile(cfg, "rdr2", "new-playthrough")
+        if (new_state is .Some(st)) {
+            assert st.synced_at == "2026-02-01T00-00-00Z"
+            assert st.files.len() == 1
+            assert st.files[0].rel_path == "new.dat"
+        } else {
+            assert false
+        }
+        assert load_state_for_profile(cfg, "rdr2", "missing-profile") is .None
+
+        let active = set_active_profile(cfg, with_profile, "new-playthrough")?
+        assert active.active_profile == "new-playthrough"
+        assert effective_active_profile(load_game(cfg, "rdr2")?) == "new-playthrough"
+
+        let unchanged = remove_game_profile(cfg, active, "default")?
+        assert unchanged.profiles.len() == 2
+        assert effective_active_profile(unchanged) == "new-playthrough"
+
+        let archive_file = "${profile_archive_dir(cfg, "rdr2", "new-playthrough")}/RDR2_new.zip"
+        svt_write(archive_file, "zipdata")?
+        let removed = remove_game_profile(cfg, unchanged, "new-playthrough")?
+        assert removed.profiles.len() == 1
+        assert removed.profiles[0].id == "default"
+        assert effective_active_profile(removed) == "default"
+        assert std.sys.Fs.exists(archive_file)?
+        assert effective_active_profile(load_game(cfg, "rdr2")?) == "default"
+    }
+}
+
+test "profile-scoped status sync snapshots and restore isolate default and new-playthrough" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sv-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let cfg = svt_cfg(root)
+        let live_default = "${root}/live/rdr2-default"
+        let live_new = "${root}/live/rdr2-new"
+        let game = svt_single_game("rdr2", "Red Dead Redemption 2", live_default)
+        save_game(cfg, game)?
+        let new_paths: Vec<LivePathSpec> = [LivePathSpec { path: live_new.clone(), label: "saves", subpath: "" }]
+        let game_with_profile = add_game_profile(cfg, game, "new-playthrough", "New Playthrough", new_paths, "")?
+
+        let new_archive = "${profile_archive_dir(cfg, "rdr2", "new-playthrough")}/RDR2_new.zip"
+        svt_write(new_archive, "new-zip-bytes")?
+        let def_status = inspect_game_profile_status(cfg, game_with_profile, "default")
+        assert def_status.archive_count == 0
+        assert def_status.archive_bytes == 0
+        let new_status = inspect_game_profile_status(cfg, game_with_profile, "new-playthrough")
+        assert new_status.archive_count == 1
+        assert new_status.archive_bytes == 13
+        assert inspect_game_status(cfg, game_with_profile).archive_count == 0
+
+        svt_write("${live_default}/default.sav", "default-v1")?
+        svt_write("${live_new}/new.sav", "new-v1")?
+        let def_before = inspect_game_profile_status(cfg, game_with_profile, "default")
+        assert def_before.kind is .LocalOnly
+        assert def_before.local_files == 1
+        let new_before = inspect_game_profile_status(cfg, game_with_profile, "new-playthrough")
+        assert new_before.kind is .LocalOnly
+        assert new_before.local_files == 1
+
+        let def_sync = execute_profile_sync(cfg, game_with_profile, "default", .Auto, false)
+        assert def_sync.ok
+        assert def_sync.pushed == 1
+        assert svt_read("${game_latest_dir(cfg, "rdr2")}/default.sav")? == "default-v1"
+        assert !std.sys.Fs.exists("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/default.sav")?
+        assert list_profile_snapshots(cfg, "rdr2", "default").len() == 1
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 0
+
+        let after_default = load_game(cfg, "rdr2")?
+        assert after_default.last_synced_at.len() > 0
+        assert after_default.profiles.len() == 2
+        assert after_default.profiles[0].id == "default"
+        assert after_default.profiles[0].last_synced_at == after_default.last_synced_at
+        assert after_default.profiles[0].last_sync_note == "pushed 1, pulled 0"
+        assert after_default.profiles[1].last_synced_at == ""
+        let default_synced_at = after_default.last_synced_at.clone()
+        let default_note = after_default.last_sync_note.clone()
+
+        let new_sync = execute_profile_sync(cfg, game_with_profile, "new-playthrough", .Auto, false)
+        assert new_sync.ok
+        assert new_sync.pushed == 1
+        assert svt_read("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/new.sav")? == "new-v1"
+        assert !std.sys.Fs.exists("${game_latest_dir(cfg, "rdr2")}/new.sav")?
+        assert list_profile_snapshots(cfg, "rdr2", "new-playthrough").len() == 1
+        assert list_profile_snapshots(cfg, "rdr2", "default").len() == 1
+        let after_new = load_game(cfg, "rdr2")?
+        assert after_new.last_synced_at == default_synced_at
+        assert after_new.last_sync_note == default_note
+        if (find_profile_index(after_new, "new-playthrough") is .Some(ix)) {
+            assert after_new.profiles[ix].last_synced_at.len() > 0
+            assert after_new.profiles[ix].last_sync_note == "pushed 1, pulled 0"
+        } else {
+            assert false
+        }
+        assert inspect_game_profile_status(cfg, after_new, "new-playthrough").archive_count == 1
+        assert inspect_game_profile_status(cfg, after_new, "default").archive_count == 0
+
+        let switched = set_active_profile(cfg, after_new, "new-playthrough")?
+        assert effective_active_profile(switched) == "new-playthrough"
+        let st_active = inspect_game_status(cfg, switched)
+        assert st_active.local_files == 1
+        assert st_active.kind is .Synced
+        assert list_snapshots(cfg, "rdr2").len() == 1
+
+        svt_write("${live_new}/new.sav", "new-v2")?
+        let via_active = execute_sync(cfg, switched, .Auto, false)
+        assert via_active.ok
+        assert via_active.pushed == 1
+        assert svt_read("${profile_latest_dir(cfg, "rdr2", "new-playthrough")}/new.sav")? == "new-v2"
+        assert svt_read("${game_latest_dir(cfg, "rdr2")}/default.sav")? == "default-v1"
+
+        let snap_new = create_profile_snapshot(cfg, after_new, "new-playthrough", "new snapshot", false)?
+        assert snap_new.file_count == 1
+        svt_write("${live_new}/new.sav", "new-v3")?
+        let dry = restore_profile_snapshot(cfg, after_new, "new-playthrough", snap_new.id.clone(), true)
+        assert dry.ok
+        assert dry.dry_run
+        assert svt_read("${live_new}/new.sav")? == "new-v3"
+        let restored = restore_profile_snapshot(cfg, after_new, "new-playthrough", snap_new.id.clone(), false)
+        assert restored.ok
+        assert svt_read("${live_new}/new.sav")? == "new-v2"
+
+        let snap_def = create_profile_snapshot(cfg, after_new, "default", "default snapshot", false)?
+        assert snap_def.file_count == 1
+        svt_write("${live_default}/default.sav", "default-v2")?
+        let restored_def = restore_profile_snapshot(cfg, after_new, "default", snap_def.id.clone(), false)
+        assert restored_def.ok
+        assert svt_read("${live_default}/default.sav")? == "default-v1"
+
+        svt_write("${live_default}/default.sav", "default-v3")?
+        let active_default = set_active_profile(cfg, after_new, "default")?
+        let active_restore = restore_snapshot(cfg, active_default, snap_def.id.clone(), false)
+        assert active_restore.ok
+        assert svt_read("${live_default}/default.sav")? == "default-v1"
+
+        let missing = restore_profile_snapshot(cfg, after_new, "new-playthrough", "no-such-snapshot", false)
+        assert !missing.ok
+    }
+}
+
+test "profile archive status merges archive entries and scans profile archive dir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sv-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let cfg = svt_cfg(root)
+        let live_default = "${root}/live/arch-default"
+        let live_new = "${root}/live/arch-new"
+        let game = svt_single_game("arch", "Archive Game", live_default)
+        save_game(cfg, game)?
+        let new_paths: Vec<LivePathSpec> = [LivePathSpec { path: live_new.clone(), label: "saves", subpath: "" }]
+        let gp = add_game_profile(cfg, game, "new-playthrough", "New", new_paths, "")?
+        let profs = gp.profiles.clone()
+        let p = profs[1].clone()
+        p.archives.push(ArchiveEntry {
+            filename: "RDR2_new.zip",
+            origin: "manual",
+            size_bytes: 99,
+            sha256: "",
+            migrated_at: "",
+        })
+        let updated_profs: Vec<SaveProfile> = []
+        for i in 0..profs.len() {
+            if (i == 1) {
+                updated_profs.push(p.clone())
+            } else {
+                updated_profs.push(profs[i].clone())
+            }
+        }
+        gp.profiles = updated_profs
+        save_game(cfg, gp)?
+        svt_write("${profile_archive_dir(cfg, "arch", "new-playthrough")}/RDR2_new.zip", "new-zip-bytes")?
+        let st_new = inspect_game_profile_status(cfg, gp, "new-playthrough")
+        assert st_new.archive_count == 1
+        assert st_new.archive_bytes == 99
+        assert inspect_game_profile_status(cfg, gp, "default").archive_count == 0
+        svt_write("${profile_archive_dir(cfg, "arch", "new-playthrough")}/extra.zip", "1234567")?
+        let st_more = inspect_game_profile_status(cfg, gp, "new-playthrough")
+        assert st_more.archive_count == 2
+        assert st_more.archive_bytes == 106
+    }
+}

@@ -1,0 +1,625 @@
+namespace bonfire
+
+// GPU-ready RGBA8 pixels plus their dimensions, returned by the native cover loader.
+pub struct CoverPixels {
+    pub rgba: Vec<u8>
+    pub width: u64
+    pub height: u64
+}
+
+@derive(std.Json)
+pub struct ArtFetchResult {
+    pub slug: str
+    pub ok: bool
+    pub source: str
+    pub path: str
+    pub message: str
+}
+
+// Raw shapes decoded from Heroic's sideload library.json.
+@derive(std.Json)
+struct ArtHeroicGameJson {
+    title: str = ""
+    art_cover: str = ""
+    art_square: str = ""
+}
+
+@derive(std.Json)
+struct ArtHeroicLibraryJson {
+    games: Vec<ArtHeroicGameJson>
+}
+
+priv fn art_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn art_is_digits(s: str) -> bool {
+    if (s.is_empty()) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < '0' || b > '9') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn art_word_count(s: str) -> u64 {
+    let count: u64 = 0
+    let in_word = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (is_ascii_alnum(b)) {
+            if (!in_word) {
+                count += 1
+                in_word = true
+            }
+        } else {
+            in_word = false
+        }
+    }
+    count
+}
+
+// Prefer a title-like parenthetical ("Sandfall (Clair Obscur: Expedition 33)") over the
+// short outer label, otherwise strip the parenthetical and keep the title outside it.
+priv fn art_extract_core_title(raw: str) -> str {
+    let t = raw.trim()
+    let open = t.find("(") catch { std.NotFound {} => return t.clone() }
+    let close = t.find_from(")", open + 1) catch { std.NotFound {} => return t.clone() }
+    let inside = t[open + 1..close].trim()
+    let before = t[0..open].trim()
+    let after = t[close + 1..].trim()
+    let outside = if (before.is_empty()) {
+        after.clone()
+    } else if (after.is_empty()) {
+        before.clone()
+    } else {
+        "${before} ${after}"
+    }
+    if (!inside.is_empty()) {
+        let outside_words = art_word_count(outside)
+        let inside_words = art_word_count(inside)
+        if (outside_words <= 1 && inside_words > outside_words) {
+            return inside.clone()
+        }
+    }
+    if (!outside.is_empty()) {
+        outside
+    } else {
+        t.clone()
+    }
+}
+
+// Splits CamelCase and alpha/digit joins ("AlanWake2" -> "Alan Wake 2",
+// "DarkSoulsIII" -> "Dark Souls III") and normalizes punctuation to spaces.
+priv fn art_split_camel(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let last_space = true
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if (i > 0 && !last_space) {
+            let prev = raw.byte(i - 1)
+            let is_upper = b >= 'A' && b <= 'Z'
+            let is_lower = b >= 'a' && b <= 'z'
+            let is_digit = b >= '0' && b <= '9'
+            let prev_lower = prev >= 'a' && prev <= 'z'
+            let prev_upper = prev >= 'A' && prev <= 'Z'
+            let prev_digit = prev >= '0' && prev <= '9'
+            let next_lower = i + 1 < n && raw.byte(i + 1) >= 'a' && raw.byte(i + 1) <= 'z'
+            let need_space = ((prev_lower || prev_digit) && is_upper)
+                || (prev_upper && is_upper && next_lower)
+                || ((prev_lower || prev_upper) && is_digit)
+                || (prev_digit && (is_upper || is_lower))
+            if (need_space) {
+                out.push_byte(' ')
+                last_space = true
+            }
+        }
+        if (is_ascii_alnum(b)) {
+            out.push_byte(b)
+            last_space = false
+        } else if (b == 39) {
+            // Apostrophes stay inside the word: "Assassin's" -> "Assassins".
+        } else if (b >= 128) {
+            out.push_byte(b)
+            last_space = false
+        } else if (!last_space) {
+            out.push_byte(' ')
+            last_space = true
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn art_split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if (cur.len() > 0) {
+                let tok = cur.to_str() catch { std.Malformed { .. } => "" }
+                if (!tok.is_empty()) {
+                    out.push(tok)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if (cur.len() > 0) {
+        let tok = cur.to_str() catch { std.Malformed { .. } => "" }
+        if (!tok.is_empty()) {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn art_acronym_expansion(low: str) -> Vec<str> {
+    if (low == "rdr") {
+        return ["Red", "Dead", "Redemption"]
+    }
+    if (low == "gta") {
+        return ["Grand", "Theft", "Auto"]
+    }
+    if (low == "cod") {
+        return ["Call", "of", "Duty"]
+    }
+    []
+}
+
+priv fn art_is_trailing_noise(low: str) -> bool {
+    low == "repack"
+        || low == "fitgirl"
+        || low == "codex"
+        || low == "skidrow"
+        || low == "plaza"
+        || low == "razor1911"
+        || low == "gog"
+        || low == "steamrip"
+        || low == "dodi"
+        || low == "elamigos"
+        || low == "zip"
+        || low == "rar"
+        || low == "7z"
+        || low == "tar"
+        || low == "gz"
+        || low == "torrent"
+        || low == "pc"
+        || low == "x64"
+        || low == "x86"
+        || low == "multi"
+}
+
+priv fn art_is_edition_word(low: str) -> bool {
+    low == "edition"
+        || low == "complete"
+        || low == "deluxe"
+        || low == "definitive"
+        || low == "ultimate"
+        || low == "remastered"
+        || low == "goty"
+        || low == "collection"
+        || low == "bundle"
+        || low == "enhanced"
+        || low == "anniversary"
+        || low == "legendary"
+}
+
+// Produces a clean human search phrase from archive or Heroic-derived titles.
+pub fn clean_search_title(raw: str) -> str {
+    if (raw.trim().is_empty()) {
+        return ""
+    }
+    let core = art_extract_core_title(raw)
+    let spaced = art_split_camel(core)
+    let raw_tokens = art_split_tokens(spaced)
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw_tokens.len()) {
+        let tok = raw_tokens[i]
+        if (i == 0) {
+            let exp = art_acronym_expansion(art_lower_ascii(tok))
+            if (exp.len() > 0) {
+                for j in 0..exp.len() {
+                    tokens.push(exp[j].clone())
+                }
+                i += 1
+                continue
+            }
+        }
+        tokens.push(tok.clone())
+        i += 1
+    }
+    let end = tokens.len()
+    let changed = true
+    while (changed && end > 0) {
+        changed = false
+        let last = tokens[end - 1]
+        let low = art_lower_ascii(last)
+        if (art_is_trailing_noise(low)) {
+            end -= 1
+            changed = true
+            continue
+        }
+        if (end >= 2 && art_is_digits(last)) {
+            let prev_low = art_lower_ascii(tokens[end - 2])
+            if (art_is_edition_word(prev_low)) {
+                end -= 1
+                changed = true
+                continue
+            }
+        }
+    }
+    if (end == 0) {
+        return raw.trim().clone()
+    }
+    let out = ""
+    for i in 0..end {
+        if (i > 0) {
+            out.push(" ")
+        }
+        out.push(tokens[i])
+    }
+    out
+}
+
+pub fn parse_steam_store_search_appid(raw: str) -> Option<str> {
+    if (raw.trim().is_empty()) {
+        return .None
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let items_opt = root.get_field("items") catch { _ => return .None }
+    let items = match items_opt {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let first = items.index(0) catch { _ => return .None }
+    let id_opt = first.get_field("id") catch { _ => return .None }
+    let id_cursor = match id_opt {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let id = id_cursor.as_u64() catch { _ => return .None }
+    let out = "${id}"
+    if (out.is_empty()) {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+pub fn parse_heroic_cover_map(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if (raw.trim().is_empty()) {
+        return out
+    }
+    let lib = std.json.decode<ArtHeroicLibraryJson>(raw) catch { _ => return out }
+    for i in 0..lib.games.len() {
+        let title = lib.games[i].title.trim()
+        if (title.is_empty()) {
+            continue
+        }
+        let cover = lib.games[i].art_cover.trim()
+        let square = lib.games[i].art_square.trim()
+        let url = if (!cover.is_empty()) { cover.clone() } else { square.clone() }
+        if (url.is_empty()) {
+            continue
+        }
+        out.insert(slugify(title), url)
+    }
+    out
+}
+
+priv fn art_percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn art_stat_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    if (path.is_empty()) {
+        return false
+    }
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    if (st.len == 0) {
+        return false
+    }
+    match st.kind {
+        .File => true
+        _ => false,
+    }
+}
+
+pub fn resolve_cover_path(cfg: Config, home: str, game: Game) -> Option<str> needs { std.sys.Fs } {
+    let cache_dir = cover_cache_dir(home)
+    let candidates: Vec<str> = [
+        game.cover_path.clone(),
+        "${cache_dir}/${game.slug}.jpg",
+        "${cache_dir}/${game.slug}.png",
+        game_cover_path(cfg, game.slug),
+        "${game_dir(cfg, game.slug)}/cover.png",
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if (art_stat_nonempty(p)) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+// Center-crops to the target aspect then resamples with Lanczos, so posters never stretch.
+priv fn art_fit_cover(src: image.Image, target_w: u32, target_h: u32) -> Option<image.Image> {
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let tw = target_w.to_u64()
+    let th = target_h.to_u64()
+    if (sw == 0 || sh == 0 || tw == 0 || th == 0) {
+        return .None
+    }
+    let crop_w: u64 = 0
+    let crop_h: u64 = 0
+    if (sw * th > sh * tw) {
+        crop_h = sh
+        crop_w = (sh * tw) / th
+    } else if (sw * th < sh * tw) {
+        crop_w = sw
+        crop_h = (sw * th) / tw
+    } else {
+        crop_w = sw
+        crop_h = sh
+    }
+    if (crop_w == 0) {
+        crop_w = 1
+    }
+    if (crop_h == 0) {
+        crop_h = 1
+    }
+    if (crop_w > sw) {
+        crop_w = sw
+    }
+    if (crop_h > sh) {
+        crop_h = sh
+    }
+    let ox = (sw - crop_w) / 2
+    let oy = (sh - crop_h) / 2
+    let src_view = src.pixels.view_of()
+    let src_stride = sw * 4
+    let row_bytes = crop_w * 4
+    let pixels: Vec<u8> = Vec.with_capacity(crop_w * crop_h * 4)
+    for y in 0..crop_h {
+        let start = (oy + y) * src_stride + ox * 4
+        for x in 0..row_bytes {
+            pixels.push(src_view[start + x])
+        }
+    }
+    let cropped = image.Image {
+        w: crop_w.to_u32()
+        h: crop_h.to_u32()
+        pixels: pixels
+    }
+    let resized = image.resample(cropped, target_w, target_h, .Lanczos) catch { _ => return .None }
+    .Some(resized)
+}
+
+pub fn load_cover_rgba(path: str, target_w: u32, target_h: u32) -> Option<CoverPixels> needs { std.sys.Fs } {
+    if (target_w == 0 || target_h == 0) {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    if (bytes.len() == 0) {
+        return .None
+    }
+    let decoded = image.decode(bytes.view_of(), image.Caps.default()) catch { _ => return .None }
+    if (decoded.w == 0 || decoded.h == 0) {
+        return .None
+    }
+    let fitted_opt = art_fit_cover(decoded, target_w, target_h)
+    let fitted = match fitted_opt {
+        .Some(img) => img,
+        .None => return .None,
+    }
+    let rgba = fitted.pixels.clone()
+    let width = fitted.w.to_u64()
+    let height = fitted.h.to_u64()
+    .Some(CoverPixels {
+        rgba: rgba
+        width: width
+        height: height
+    })
+}
+
+priv fn art_result(slug: str, ok: bool, source: str, path: str, message: str) -> ArtFetchResult {
+    ArtFetchResult {
+        slug: slug.clone()
+        ok: ok
+        source: source.clone()
+        path: path.clone()
+        message: message.clone()
+    }
+}
+
+priv fn art_download_to_file(url: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (url.is_empty()) {
+        return false
+    }
+    std.sys.Fs.remove(dest) catch { _ => () }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "Bonfire/0.1")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, url)
+    let _out = std.sys.Process.run(cmd) catch { _ => return false }
+    art_stat_nonempty(dest)
+}
+
+priv fn art_http_get_text(url: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "Bonfire/0.1")
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    out.stdout
+}
+
+// Decodes a downloaded file, center-crops/resamples it to the 460x215 card ratio, and
+// encodes JPEG at quality 90. A validated but non-transcodable file is kept as-is.
+priv fn art_prepare_cover_bytes(src_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(src_path) catch { _ => return .None }
+    if (bytes.len() == 0) {
+        return .None
+    }
+    let decoded = image.decode(bytes.view_of(), image.Caps.default()) catch { _ => return .None }
+    if (decoded.w == 0 || decoded.h == 0) {
+        return .None
+    }
+    let fitted_opt = art_fit_cover(decoded, 460, 215)
+    let fitted = match fitted_opt {
+        .Some(img) => img,
+        .None => return .Some(bytes),
+    }
+    let encoded = image.jpeg_encode(fitted, 90) catch { _ => return .Some(bytes) }
+    if (encoded.len() > 0) {
+        .Some(encoded)
+    } else {
+        .Some(bytes)
+    }
+}
+
+priv fn art_download_cover_to(url: str, tmp: str, out_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let u = url.trim()
+    if (u.is_empty()) {
+        return false
+    }
+    if (!art_download_to_file(u, tmp)) {
+        return false
+    }
+    let prepared = art_prepare_cover_bytes(tmp)
+    let bytes = match prepared {
+        .Some(b) => b,
+        .None => return false,
+    }
+    std.sys.Fs.write_atomic(out_path, bytes.view_of()) catch { _ => return false }
+    true
+}
+
+pub fn fetch_cover_for_game(cfg: Config, home: str, game: Game, force: bool) -> ArtFetchResult needs { std.sys.Fs, std.sys.Process } {
+    let slug = game.slug.clone()
+    if (!force) {
+        let existing = resolve_cover_path(cfg, home, game)
+        if (existing is .Some(found)) {
+            return art_result(slug, true, "cached", found, "using cached cover")
+        }
+    }
+    let cache_dir = cover_cache_dir(home)
+    std.sys.Fs.make_dir_all(cache_dir) catch { _ => return art_result(slug, false, "none", "", "cannot create cover cache directory") }
+    let cache_path = "${cache_dir}/${slug}.jpg"
+    let tmp = "${cache_dir}/.${slug}.art-fetch.tmp"
+    let source = ""
+
+    // 1. Explicit cover URL from the game manifest.
+    if (source.is_empty() && !game.cover_url.trim().is_empty()) {
+        if (art_download_cover_to(game.cover_url, tmp, cache_path)) {
+            source = "cover_url"
+        }
+    }
+
+    // 2. Known Steam app id -> Steam CDN header (460x215 landscape).
+    if (source.is_empty() && !game.steam_appid.trim().is_empty()) {
+        let appid = game.steam_appid.trim()
+        let url = "https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/header.jpg"
+        if (art_download_cover_to(url, tmp, cache_path)) {
+            source = "steam_cdn"
+        }
+    }
+
+    // 3. Steam Store search by cleaned title, preferring the landscape header.
+    if (source.is_empty()) {
+        let title_for_search = if (!game.title.trim().is_empty()) { game.title.clone() } else { game.slug.clone() }
+        let cleaned = clean_search_title(title_for_search)
+        if (!cleaned.is_empty()) {
+            let term = art_percent_encode(cleaned)
+            let search_url = "https://store.steampowered.com/api/storesearch/?term=${term}&l=english&cc=US"
+            let raw = art_http_get_text(search_url)
+            let appid = match parse_steam_store_search_appid(raw) {
+                .Some(id) => id,
+                .None => "",
+            }
+            if (!appid.is_empty()) {
+                let base = "https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}"
+                let candidates: Vec<str> = [
+                    "${base}/header.jpg",
+                    "${base}/capsule_616x353.jpg",
+                    "${base}/library_600x900.jpg",
+                ]
+                for i in 0..candidates.len() {
+                    if (source.is_empty() && art_download_cover_to(candidates[i], tmp, cache_path)) {
+                        source = "steam_store"
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Heroic sideload library SteamGridDB art as the fallback.
+    if (source.is_empty()) {
+        let lib_path = "${cfg.heroic_config}/sideload_apps/library.json"
+        let raw = std.sys.Fs.read_text(lib_path) catch { _ => "" }
+        if (!raw.is_empty()) {
+            let covers = parse_heroic_cover_map(raw)
+            let title_key = if (!game.title.trim().is_empty()) { game.title.clone() } else { game.slug.clone() }
+            let key = slugify(title_key)
+            let cover_opt = covers.lookup(key)
+            let url = match cover_opt {
+                .Some(u) => u,
+                .None => "",
+            }
+            if (!url.is_empty() && art_download_cover_to(url, tmp, cache_path)) {
+                source = "heroic"
+            }
+        }
+    }
+
+    std.sys.Fs.remove(tmp) catch { _ => () }
+    if (source.is_empty()) {
+        return art_result(slug, false, "none", "", "no cover art found")
+    }
+    if (is_drive_mounted(cfg)) {
+        let drive_cover = game_cover_path(cfg, game.slug)
+        let cache_bytes = std.sys.Fs.read(cache_path) catch { _ => Vec.new() }
+        if (!cache_bytes.is_empty()) {
+            std.sys.Fs.make_dir_all(game_dir(cfg, game.slug)) catch { _ => () }
+            std.sys.Fs.write_atomic(drive_cover, cache_bytes.view_of()) catch { _ => () }
+        }
+    }
+    art_result(slug, true, source, cache_path, "cover saved")
+}

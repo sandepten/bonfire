@@ -306,37 +306,106 @@ pub fn cover_paint(seed: u64, w: f32, h: f32, mut c: ui.canvas.Ctx) {
     c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(w, 0.5), edge)
 }
 
-/// Paints the faceted Bonfire brand mark: a blue/violet hexagon gem with a bold white V.
+/// Paints the Bonfire brand mark: a dark rounded tile with a layered amber, orange,
+/// and gold flame.
 pub fn brand_paint(size: f32, mut c: ui.canvas.Ctx) {
     if !(size > 0.0) || !std.f32.is_finite(size) {
         return
     }
-    let p = palette()
     let s = size
     let center = ui.canvas.Pt.new(s * 0.5, s * 0.5)
-    let pts: [ui.canvas.Pt; 6] = [
-        ui.canvas.Pt.new(s * 0.5, s * 0.04),
-        ui.canvas.Pt.new(s * 0.90, s * 0.27),
-        ui.canvas.Pt.new(s * 0.90, s * 0.73),
-        ui.canvas.Pt.new(s * 0.5, s * 0.96),
-        ui.canvas.Pt.new(s * 0.10, s * 0.73),
-        ui.canvas.Pt.new(s * 0.10, s * 0.27),
+    let tile_pts: [ui.canvas.Pt; 8] = [
+        ui.canvas.Pt.new(s * 0.30, s * 0.04),
+        ui.canvas.Pt.new(s * 0.70, s * 0.04),
+        ui.canvas.Pt.new(s * 0.96, s * 0.30),
+        ui.canvas.Pt.new(s * 0.96, s * 0.70),
+        ui.canvas.Pt.new(s * 0.70, s * 0.96),
+        ui.canvas.Pt.new(s * 0.30, s * 0.96),
+        ui.canvas.Pt.new(s * 0.04, s * 0.70),
+        ui.canvas.Pt.new(s * 0.04, s * 0.30),
+    ]
+    let tile_dark = ui.Color.srgb(24u8, 26u8, 36u8, 1.0)
+    let tile_low = ui.Color.srgb(46u8, 32u8, 32u8, 1.0)
+    for i in 0..8u64 {
+        let j = (i + 1u64) % 8u64
+        let mix = i.to_f32() / 8.0
+        let ink = ui.Color.mix_srgb(tile_dark, tile_low, mix * 0.75)
+        c.tri_solid(center, tile_pts[i], tile_pts[j], ink, 0u32)
+    }
+    let deep = ui.Color.srgb(234u8, 88u8, 12u8, 1.0)
+    let amber = ui.Color.srgb(249u8, 115u8, 22u8, 1.0)
+    let gold = ui.Color.srgb(251u8, 191u8, 36u8, 1.0)
+    let pale = ui.Color.srgb(254u8, 240u8, 180u8, 1.0)
+    let outer_tints: [ui.Color; 8] = [gold, amber, amber, amber, deep, amber, amber, gold]
+    let outer_mid = ui.canvas.Pt.new(s * 0.50, s * 0.66)
+    let outer: [ui.canvas.Pt; 8] = [
+        ui.canvas.Pt.new(s * 0.52, s * 0.12),
+        ui.canvas.Pt.new(s * 0.64, s * 0.34),
+        ui.canvas.Pt.new(s * 0.77, s * 0.55),
+        ui.canvas.Pt.new(s * 0.71, s * 0.78),
+        ui.canvas.Pt.new(s * 0.50, s * 0.94),
+        ui.canvas.Pt.new(s * 0.29, s * 0.78),
+        ui.canvas.Pt.new(s * 0.23, s * 0.55),
+        ui.canvas.Pt.new(s * 0.38, s * 0.34),
+    ]
+    for i in 0..8u64 {
+        let j = (i + 1u64) % 8u64
+        c.tri(outer_mid, outer[i], outer[j], deep, outer_tints[i], outer_tints[j], 0u32)
+    }
+    let inner_mid = ui.canvas.Pt.new(s * 0.50, s * 0.68)
+    let inner: [ui.canvas.Pt; 6] = [
+        ui.canvas.Pt.new(s * 0.51, s * 0.35),
+        ui.canvas.Pt.new(s * 0.63, s * 0.56),
+        ui.canvas.Pt.new(s * 0.63, s * 0.74),
+        ui.canvas.Pt.new(s * 0.50, s * 0.86),
+        ui.canvas.Pt.new(s * 0.37, s * 0.74),
+        ui.canvas.Pt.new(s * 0.37, s * 0.56),
     ]
     for i in 0..6u64 {
         let j = (i + 1u64) % 6u64
-        let ink = match i {
-            0u64 => p.accent_hover
-            1u64 => p.accent
-            2u64 => p.accent_pressed
-            3u64 => p.accent
-            4u64 => p.archived
-            _ => p.accent_pressed
-        }
-        c.tri_solid(center, pts[i], pts[j], ink, 0u32)
+        let hi = if i == 0u64 { pale } else { gold }
+        let hj = if j == 0u64 { pale } else { gold }
+        c.tri(inner_mid, inner[i], inner[j], gold, hi, hj, 0u32)
     }
-    let vst = ui.canvas.StrokeStyle { width: s * 0.09, ink: p.text, caps: ui.CAP_ROUND }
-    c.line(ui.canvas.Pt.new(s * 0.34, s * 0.34), ui.canvas.Pt.new(s * 0.50, s * 0.66), vst)
-    c.line(ui.canvas.Pt.new(s * 0.50, s * 0.66), ui.canvas.Pt.new(s * 0.66, s * 0.34), vst)
+    let core: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(s * 0.51, s * 0.54),
+        ui.canvas.Pt.new(s * 0.58, s * 0.68),
+        ui.canvas.Pt.new(s * 0.50, s * 0.81),
+        ui.canvas.Pt.new(s * 0.42, s * 0.68),
+    ]
+    for i in 0..4u64 {
+        let j = (i + 1u64) % 4u64
+        c.tri_solid(inner_mid, core[i], core[j], pale, 0u32)
+    }
+    let rim = ui.canvas.StrokeStyle { width: s * 0.045, ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.18), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(s * 0.18, s * 0.30), ui.canvas.Pt.new(s * 0.32, s * 0.16), rim)
+    c.line(ui.canvas.Pt.new(s * 0.82, s * 0.70), ui.canvas.Pt.new(s * 0.68, s * 0.84), rim)
+}
+
+/// Display name for a save profile id on a game, falling back to Default.
+pub fn profile_name_for(game: Game, profile_id: str) -> str {
+    let pid = effective_profile_id(profile_id)
+    let profs = ensure_default_profiles(game)
+    for i in 0..profs.len() {
+        if profs[i].id == pid {
+            let nm = profs[i].name.trim()
+            if nm.len() > 0u64 {
+                return nm.clone()
+            }
+            return pid
+        }
+    }
+    "Default"
+}
+
+/// Tiny library card badge text for a game's save profile count.
+pub fn profile_badge_for(game: Game) -> str {
+    let n = ensure_default_profiles(game).len()
+    if n == 1u64 {
+        "1 profile"
+    } else {
+        "${n} profiles"
+    }
 }
 
 /// Confidence pill color for a Discover candidate.
