@@ -1,0 +1,1005 @@
+namespace bonfire
+
+@overflow(wrap)
+pub fn content_hash_bytes(data: [u8]) -> str {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while (i < data.len()) {
+        h = h ^ data[i].to_u64()
+        h = h * 1099511628211
+        i += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    let digits = "0123456789abcdef"
+    let j: u64 = 0
+    while (j < 16) {
+        let nib = (h >> 60) & 15
+        out.push_byte(digits.byte(nib))
+        h = h << 4
+        j += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sv_compare_records(a: FileRecord, b: FileRecord) -> bool {
+    match std.text.cmp(a.rel_path, b.rel_path) {
+        .Less => false
+        .Equal => false
+        .Greater => true
+    }
+}
+
+priv fn sv_sort_records(mut records: Vec<FileRecord>) {
+    let i: u64 = 1
+    while (i < records.len()) {
+        let j = i
+        while (j > 0) {
+            if (!sv_compare_records(records[j - 1], records[j])) {
+                break
+            }
+            records.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn scan_dir(root: str, ignore_globs: [str]) -> Vec<FileRecord> needs { std.sys.Fs } {
+    let out: Vec<FileRecord> = []
+    if (!(std.sys.Fs.exists(root) catch { _ => false })) {
+        return out
+    }
+    let stack: Vec<(str, str)> = []
+    stack.push(("", root.clone()))
+    while (!stack.is_empty()) {
+        let pair = stack.pop() catch { _ => break }
+        let (rel_dir, abs_dir) = pair
+        let entries = std.sys.Fs.list(abs_dir) catch { _ => continue }
+        for e in entries {
+            let child_rel = if rel_dir.len() == 0 { e.name.clone() } else { "${rel_dir}/${e.name}" }
+            if (is_save_ignored(child_rel, ignore_globs)) {
+                continue
+            }
+            let child_abs = "${abs_dir}/${e.name}"
+            if (e.kind is std.sys.FileKind.Dir) {
+                stack.push((child_rel, child_abs))
+            } else if (e.kind is std.sys.FileKind.File) {
+                let data = std.sys.Fs.read(child_abs) catch { _ => continue }
+                let st = std.sys.Fs.stat(child_abs) catch { _ => continue }
+                let hash = content_hash_bytes(data.view_of())
+                let mtime = std.i64.div_floor(st.modified.ns, 1000000000)
+                out.push(FileRecord {
+                    rel_path: child_rel,
+                    size_bytes: st.len,
+                    mtime_sec: mtime,
+                    content_hash: hash,
+                })
+            }
+        }
+    }
+    sv_sort_records(mut out)
+    out
+}
+
+priv fn sv_find_record(records: [FileRecord], path: str) -> Option<FileRecord> {
+    for r in records {
+        if (r.rel_path == path) {
+            return .Some(FileRecord {
+                rel_path: r.rel_path.clone(),
+                size_bytes: r.size_bytes,
+                mtime_sec: r.mtime_sec,
+                content_hash: r.content_hash.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn sv_opt_present(o: Option<FileRecord>) -> bool {
+    match o {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn sv_opt_size(o: Option<FileRecord>) -> u64 {
+    match o {
+        .Some(v) => v.size_bytes
+        .None => 0
+    }
+}
+
+priv fn sv_opt_hash(o: Option<FileRecord>) -> str {
+    match o {
+        .Some(v) => v.content_hash.clone()
+        .None => ""
+    }
+}
+
+priv fn sv_opt_same(a: Option<FileRecord>, b: Option<FileRecord>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.content_hash == y.content_hash,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn sv_add_path(mut paths: Vec<str>, path: str) {
+    for p in paths {
+        if (p == path) {
+            return
+        }
+    }
+    paths.push(path.clone())
+}
+
+priv fn sv_make_action(kind: SyncActionKind, rel_path: str, reason: str, local_size: u64, remote_size: u64) -> SyncAction {
+    SyncAction {
+        kind: kind,
+        rel_path: rel_path.clone(),
+        reason: reason.clone(),
+        local_size: local_size,
+        remote_size: remote_size,
+    }
+}
+
+pub fn plan_sync(slug: str, local: [FileRecord], remote: [FileRecord], last: [FileRecord], direction: SyncDirection) -> SyncPlan {
+    let paths: Vec<str> = []
+    for r in local {
+        sv_add_path(mut paths, r.rel_path)
+    }
+    for r in remote {
+        sv_add_path(mut paths, r.rel_path)
+    }
+    for r in last {
+        sv_add_path(mut paths, r.rel_path)
+    }
+    paths.sort()
+    let actions: Vec<SyncAction> = []
+    let push_count: u64 = 0
+    let pull_count: u64 = 0
+    let same_count: u64 = 0
+    let conflict_count: u64 = 0
+    for path in paths {
+        let l = sv_find_record(local, path)
+        let r = sv_find_record(remote, path)
+        let b = sv_find_record(last, path)
+        let l_present = sv_opt_present(l.clone())
+        let r_present = sv_opt_present(r.clone())
+        let b_present = sv_opt_present(b.clone())
+        let l_size = sv_opt_size(l.clone())
+        let r_size = sv_opt_size(r.clone())
+        if (direction is .Push) {
+            if (l_present) {
+                if (r_present && sv_opt_same(l.clone(), r.clone())) {
+                    same_count += 1
+                    actions.push(sv_make_action(.KeepSame, path, "same local and remote", l_size, r_size))
+                } else {
+                    push_count += 1
+                    let reason = if r_present { "local differs from remote (push)" } else { "local only (push)" }
+                    actions.push(sv_make_action(.PushFile, path, reason, l_size, r_size))
+                }
+            } else if (r_present) {
+                actions.push(sv_make_action(.Skip, path, "remote only kept in push", l_size, r_size))
+            } else {
+                actions.push(sv_make_action(.Skip, path, "deleted on both sides", l_size, r_size))
+            }
+        } else if (direction is .Pull) {
+            if (r_present) {
+                if (l_present && sv_opt_same(l.clone(), r.clone())) {
+                    same_count += 1
+                    actions.push(sv_make_action(.KeepSame, path, "same local and remote", l_size, r_size))
+                } else {
+                    pull_count += 1
+                    let reason = if l_present { "remote differs from local (pull)" } else { "remote only (pull)" }
+                    actions.push(sv_make_action(.PullFile, path, reason, l_size, r_size))
+                }
+            } else if (l_present) {
+                actions.push(sv_make_action(.Skip, path, "local only kept in pull", l_size, r_size))
+            } else {
+                actions.push(sv_make_action(.Skip, path, "deleted on both sides", l_size, r_size))
+            }
+        } else {
+            if (l_present && !r_present) {
+                push_count += 1
+                actions.push(sv_make_action(.PushFile, path, "local only", l_size, r_size))
+            } else if (!l_present && r_present) {
+                pull_count += 1
+                actions.push(sv_make_action(.PullFile, path, "remote only", l_size, r_size))
+            } else if (!l_present && !r_present) {
+                actions.push(sv_make_action(.Skip, path, "deleted on both sides", l_size, r_size))
+            } else if (sv_opt_same(l.clone(), r.clone())) {
+                same_count += 1
+                actions.push(sv_make_action(.KeepSame, path, "same local and remote", l_size, r_size))
+            } else if (b_present) {
+                let l_changed = !sv_opt_same(l.clone(), b.clone())
+                let r_changed = !sv_opt_same(r.clone(), b.clone())
+                if (l_changed && !r_changed) {
+                    push_count += 1
+                    actions.push(sv_make_action(.PushFile, path, "baseline local changed", l_size, r_size))
+                } else if (!l_changed && r_changed) {
+                    pull_count += 1
+                    actions.push(sv_make_action(.PullFile, path, "baseline remote changed", l_size, r_size))
+                } else {
+                    conflict_count += 1
+                    actions.push(sv_make_action(.ConflictFile, path, "both sides changed vs baseline", l_size, r_size))
+                }
+            } else {
+                conflict_count += 1
+                actions.push(sv_make_action(.ConflictFile, path, "both sides differ with no baseline", l_size, r_size))
+            }
+        }
+    }
+    SyncPlan {
+        slug: slug.clone(),
+        direction: direction,
+        push_count: push_count,
+        pull_count: pull_count,
+        same_count: same_count,
+        conflict_count: conflict_count,
+        actions: actions,
+    }
+}
+
+priv fn sv_snapshot_before(a: SnapshotInfo, b: SnapshotInfo) -> bool {
+    match std.text.cmp(a.created_at, b.created_at) {
+        .Greater => true
+        .Less => false
+        .Equal => match std.text.cmp(a.id, b.id) {
+            .Greater => true
+            .Less => false
+            .Equal => false
+        }
+    }
+}
+
+priv fn sv_sort_snapshots(mut snaps: Vec<SnapshotInfo>) {
+    let i: u64 = 1
+    while (i < snaps.len()) {
+        let j = i
+        while (j > 0) {
+            if (!sv_snapshot_before(snaps[j], snaps[j - 1])) {
+                break
+            }
+            snaps.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn list_snapshots(cfg: Config, slug: str) -> Vec<SnapshotInfo> needs { std.sys.Fs } {
+    let out: Vec<SnapshotInfo> = []
+    let root = game_snapshots_dir(cfg, slug)
+    let entries = std.sys.Fs.list(root) catch { _ => return out }
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) {
+            let meta = "${root}/${e.name}/snapshot.json"
+            let text = std.sys.Fs.read_text(meta) catch { _ => continue }
+            let info = std.json.decode<SnapshotInfo>(text) catch { _ => continue }
+            out.push(move info)
+        }
+    }
+    sv_sort_snapshots(mut out)
+    out
+}
+
+priv fn sv_stat_time(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return "" }
+    let dt = std.time.utc(st.modified)
+    std.time.format_civil(dt, "%Y-%m-%dT%H-%M-%SZ")
+}
+
+priv fn sv_ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => return }
+    if (parent.len() > 0) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+priv fn sv_local_path_for(game: Game, rel: str) -> Option<str> {
+    for spec in game.live_paths {
+        if (spec.subpath.len() > 0) {
+            let prefix = "${spec.subpath}/"
+            if (rel.starts_with(prefix)) {
+                return .Some("${spec.path}/${rel[prefix.len()..]}")
+            }
+        }
+    }
+    for spec in game.live_paths {
+        if (spec.subpath.len() == 0) {
+            return .Some("${spec.path}/${rel}")
+        }
+    }
+    .None
+}
+
+priv fn sv_local_records(cfg: Config, game: Game) -> Vec<FileRecord> needs { std.sys.Fs } {
+    let out: Vec<FileRecord> = []
+    for spec in game.live_paths {
+        let recs = scan_dir(spec.path, cfg.ignore_globs.view_of())
+        for rec in recs {
+            let target_rel = if (spec.subpath.len() > 0) { "${spec.subpath}/${rec.rel_path}" } else { rec.rel_path.clone() }
+            out.push(FileRecord {
+                rel_path: target_rel,
+                size_bytes: rec.size_bytes,
+                mtime_sec: rec.mtime_sec,
+                content_hash: rec.content_hash.clone(),
+            })
+        }
+    }
+    sv_sort_records(mut out)
+    out
+}
+
+priv fn sv_remote_records(cfg: Config, slug: str) -> Vec<FileRecord> needs { std.sys.Fs } {
+    scan_dir(game_latest_dir(cfg, slug), cfg.ignore_globs.view_of())
+}
+
+priv fn sv_state_files(cfg: Config, slug: str) -> Vec<FileRecord> needs { std.sys.Fs } {
+    let st = load_state(cfg, slug)
+    match st {
+        .Some(v) => v.files,
+        .None => [],
+    }
+}
+
+pub fn create_snapshot(cfg: Config, game: Game, label: str, from_remote: bool) -> SnapshotInfo needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_game_dirs(cfg, game.slug)?
+    let root = game_snapshots_dir(cfg, game.slug)
+    std.sys.Fs.make_dir_all(root)?
+    let base_time = sv_stat_time(root)
+    let base = if (base_time.len() > 0) { "snap-${base_time}" } else { "snap" }
+    let id = base.clone()
+    let suffix: u64 = 2
+    while (std.sys.Fs.exists("${root}/${id}") catch { _ => false }) {
+        id = "${base}-${suffix}"
+        suffix += 1
+    }
+    let snap_dir = "${root}/${id}"
+    std.sys.Fs.make_dir_all(snap_dir)?
+    let files_dir = "${snap_dir}/files"
+    std.sys.Fs.make_dir_all(files_dir)?
+    let created_at = sv_stat_time(snap_dir)
+    let file_count: u64 = 0
+    let total_bytes: u64 = 0
+    if (from_remote) {
+        let source_root = game_latest_dir(cfg, game.slug)
+        let recs = scan_dir(source_root, cfg.ignore_globs.view_of())
+        for rec in recs {
+            let source = "${source_root}/${rec.rel_path}"
+            let target = "${files_dir}/${rec.rel_path}"
+            sv_ensure_parent(target)?
+            let _ = std.sys.Fs.copy_file(source, target)?
+            file_count += 1
+            total_bytes += rec.size_bytes
+        }
+    } else {
+        for spec in game.live_paths {
+            let recs = scan_dir(spec.path, cfg.ignore_globs.view_of())
+            for rec in recs {
+                let rel = if (spec.subpath.len() > 0) { "${spec.subpath}/${rec.rel_path}" } else { rec.rel_path.clone() }
+                let source = "${spec.path}/${rec.rel_path}"
+                let target = "${files_dir}/${rel}"
+                sv_ensure_parent(target)?
+                let _ = std.sys.Fs.copy_file(source, target)?
+                file_count += 1
+                total_bytes += rec.size_bytes
+            }
+        }
+    }
+    let origin = if (from_remote) { "remote" } else { "local" }
+    let obytes = std.bytes.of_str(origin)
+    std.sys.Fs.write_atomic("${snap_dir}/origin.txt", obytes.view_of())?
+    let info = SnapshotInfo {
+        id: id.clone(),
+        path: snap_dir.clone(),
+        label: label.clone(),
+        file_count: file_count,
+        total_bytes: total_bytes,
+        created_at: created_at,
+    }
+    let text = std.json.encode(info)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic("${snap_dir}/snapshot.json", bytes.view_of())?
+    info
+}
+
+pub fn inspect_game_status(cfg: Config, game: Game) -> GameStatus needs { std.sys.Fs } {
+    let local = sv_local_records(cfg, game)
+    let remote = sv_remote_records(cfg, game.slug)
+    let baseline = sv_state_files(cfg, game.slug)
+    let plan = plan_sync(game.slug, local.view_of(), remote.view_of(), baseline.view_of(), .Auto)
+    let local_bytes: u64 = 0
+    for r in local {
+        local_bytes += r.size_bytes
+    }
+    let remote_bytes: u64 = 0
+    for r in remote {
+        remote_bytes += r.size_bytes
+    }
+    let archive_bytes: u64 = 0
+    for a in game.archives {
+        archive_bytes += a.size_bytes
+    }
+    let snaps = list_snapshots(cfg, game.slug)
+    let snapshot_count = snaps.len()
+    let local_exists = false
+    for spec in game.live_paths {
+        if (std.sys.Fs.exists(spec.path) catch { _ => false }) {
+            local_exists = true
+        }
+    }
+    if (local.len() > 0) {
+        local_exists = true
+    }
+    let remote_exists = remote.len() > 0 || (std.sys.Fs.exists(game_latest_dir(cfg, game.slug)) catch { _ => false })
+    let kind: GameStatusKind = if (game.mode is .ArchiveOnly || (game.live_paths.len() == 0 && game.archives.len() > 0)) {
+        .Archived
+    } else if (game.live_paths.len() == 0) {
+        .NotConfigured
+    } else if (plan.conflict_count > 0) {
+        .Conflict
+    } else if (local.len() == 0 && remote.len() == 0) {
+        if (local_exists || remote_exists) { .Synced } else { .Missing }
+    } else if (local.len() == 0) {
+        .CloudOnly
+    } else if (remote.len() == 0) {
+        .LocalOnly
+    } else if (plan.push_count > 0 && plan.pull_count == 0) {
+        .LocalNewer
+    } else if (plan.pull_count > 0 && plan.push_count == 0) {
+        .CloudNewer
+    } else if (plan.push_count == 0 && plan.pull_count == 0) {
+        .Synced
+    } else {
+        .LocalNewer
+    }
+    let summary = "${status_label(kind)}: ${local.len()} local, ${remote.len()} remote, ${plan.conflict_count} conflicts"
+    GameStatus {
+        slug: game.slug.clone(),
+        title: game.title.clone(),
+        kind: kind,
+        local_files: local.len(),
+        local_bytes: local_bytes,
+        remote_files: remote.len(),
+        remote_bytes: remote_bytes,
+        archive_count: game.archives.len(),
+        archive_bytes: archive_bytes,
+        snapshot_count: snapshot_count,
+        conflict_count: plan.conflict_count,
+        local_exists: local_exists,
+        remote_exists: remote_exists,
+        summary: summary,
+    }
+}
+
+priv fn sv_synced_baseline(local: [FileRecord], remote: [FileRecord]) -> Vec<FileRecord> {
+    let out: Vec<FileRecord> = []
+    for lr in local {
+        let found = sv_find_record(remote, lr.rel_path)
+        if (found is .Some(rr)) {
+            if (rr.content_hash == lr.content_hash) {
+                out.push(FileRecord {
+                    rel_path: lr.rel_path.clone(),
+                    size_bytes: lr.size_bytes,
+                    mtime_sec: lr.mtime_sec,
+                    content_hash: lr.content_hash.clone(),
+                })
+            }
+        }
+    }
+    sv_sort_records(mut out)
+    out
+}
+
+priv fn sv_push_file(cfg: Config, game: Game, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = sv_local_path_for(game, rel)
+    let source = match found {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let target = "${game_latest_dir(cfg, game.slug)}/${rel}"
+    sv_ensure_parent(target)?
+    let _ = std.sys.Fs.copy_file(source, target)?
+    true
+}
+
+priv fn sv_pull_file(cfg: Config, game: Game, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = sv_local_path_for(game, rel)
+    let target = match found {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let source = "${game_latest_dir(cfg, game.slug)}/${rel}"
+    sv_ensure_parent(target)?
+    let _ = std.sys.Fs.copy_file(source, target)?
+    true
+}
+
+priv fn sv_execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let local = sv_local_records(cfg, game)
+    let remote = sv_remote_records(cfg, game.slug)
+    let baseline = sv_state_files(cfg, game.slug)
+    let plan = plan_sync(game.slug, local.view_of(), remote.view_of(), baseline.view_of(), direction)
+    if (dry_run) {
+        let message = "dry run: ${plan.push_count} push, ${plan.pull_count} pull, ${plan.conflict_count} conflict"
+        return SyncResult {
+            slug: game.slug.clone(),
+            ok: true,
+            message: message,
+            pushed: plan.push_count,
+            pulled: plan.pull_count,
+            conflicts: plan.conflict_count,
+            snapshot_id: "",
+            dry_run: true,
+        }
+    }
+    if (direction is .Auto && plan.conflict_count > 0) {
+        return SyncResult {
+            slug: game.slug.clone(),
+            ok: false,
+            message: "conflicts require explicit Push or Pull",
+            pushed: 0,
+            pulled: 0,
+            conflicts: plan.conflict_count,
+            snapshot_id: "",
+            dry_run: false,
+        }
+    }
+    ensure_game_dirs(cfg, game.slug)?
+    let snapshot_id = ""
+    if (plan.push_count > 0) {
+        let snap = create_snapshot(cfg, game, "pre-push", true)?
+        snapshot_id = snap.id.clone()
+    }
+    if (plan.pull_count > 0) {
+        let snap = create_snapshot(cfg, game, "pre-pull", false)?
+        snapshot_id = snap.id.clone()
+    }
+    let pushed: u64 = 0
+    let pulled: u64 = 0
+    let conflicts: u64 = 0
+    for action in plan.actions {
+        match action.kind {
+            .PushFile => {
+                if (sv_push_file(cfg, game, action.rel_path)?) {
+                    pushed += 1
+                }
+            }
+            .PullFile => {
+                if (sv_pull_file(cfg, game, action.rel_path)?) {
+                    pulled += 1
+                }
+            }
+            .ConflictFile => {
+                conflicts += 1
+            }
+            .KeepSame => {}
+            .DeleteRemote => {}
+            .Skip => {}
+        }
+    }
+    let local_after = sv_local_records(cfg, game)
+    let remote_after = sv_remote_records(cfg, game.slug)
+    let files = sv_synced_baseline(local_after.view_of(), remote_after.view_of())
+    let state = SyncState {
+        slug: game.slug.clone(),
+        synced_at: now.clone(),
+        files: files,
+    }
+    save_state(cfg, state)?
+    let updated = game.clone()
+    updated.last_synced_at = now.clone()
+    let message = if (pushed == 0 && pulled == 0) { "already in sync" } else { "pushed ${pushed}, pulled ${pulled}" }
+    updated.last_sync_note = message.clone()
+    save_game(cfg, updated)?
+    let _ = rebuild_registry(cfg)?
+    SyncResult {
+        slug: game.slug.clone(),
+        ok: true,
+        message: message,
+        pushed: pushed,
+        pulled: pulled,
+        conflicts: conflicts,
+        snapshot_id: snapshot_id,
+        dry_run: false,
+    }
+}
+
+pub fn execute_sync(cfg: Config, game: Game, direction: SyncDirection, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    let now = utc_timestamp_now()
+    let slug = game.slug.clone()
+    let res = sv_execute_sync(cfg, game, direction, dry_run, now.clone()) catch {
+        std.sys.IoError { .. } => SyncResult {
+            slug: slug.clone(),
+            ok: false,
+            message: "sync io error",
+            pushed: 0,
+            pulled: 0,
+            conflicts: 0,
+            snapshot_id: "",
+            dry_run: dry_run,
+        }
+    }
+    if (!dry_run) {
+        append_activity(cfg, ActivityEvent {
+            timestamp: now.clone(),
+            action: "sync",
+            slug: res.slug.clone(),
+            status: if (res.ok) { "ok" } else { "error" },
+            detail: res.message.clone(),
+        })
+    }
+    res
+}
+
+priv fn sv_rel_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (!(std.sys.Fs.exists(root) catch { _ => false })) {
+        return out
+    }
+    let stack: Vec<(str, str)> = []
+    stack.push(("", root.clone()))
+    while (!stack.is_empty()) {
+        let pair = stack.pop() catch { _ => break }
+        let (rel_dir, abs_dir) = pair
+        let entries = std.sys.Fs.list(abs_dir) catch { _ => continue }
+        for e in entries {
+            let child_rel = if (rel_dir.len() == 0) { e.name.clone() } else { "${rel_dir}/${e.name}" }
+            let child_abs = "${abs_dir}/${e.name}"
+            if (e.kind is std.sys.FileKind.Dir) {
+                stack.push((child_rel, child_abs))
+            } else if (e.kind is std.sys.FileKind.File) {
+                out.push(child_rel)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn sv_find_snapshot(cfg: Config, slug: str, snapshot_id: str) -> Option<SnapshotInfo> needs { std.sys.Fs } {
+    let snaps = list_snapshots(cfg, slug)
+    for s in snaps {
+        if (s.id == snapshot_id) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn sv_snapshot_origin(info: SnapshotInfo) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${info.path}/origin.txt") catch { _ => return false }
+    match std.text.cmp(text.trim(), "remote") {
+        .Equal => true
+        .Less => false
+        .Greater => false
+    }
+}
+
+priv fn sv_restore_snapshot(cfg: Config, game: Game, info: SnapshotInfo, dry_run: bool, now: str) -> SyncResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files_root = "${info.path}/files"
+    let rels = sv_rel_files(files_root)
+    let from_remote = sv_snapshot_origin(info.clone())
+    if (dry_run) {
+        let count = rels.len()
+        let pushed = if (from_remote) { count } else { 0 }
+        let pulled = if (from_remote) { 0 } else { count }
+        let message = "dry run restore ${info.id}: ${count} files"
+        return SyncResult {
+            slug: game.slug.clone(),
+            ok: true,
+            message: message,
+            pushed: pushed,
+            pulled: pulled,
+            conflicts: 0,
+            snapshot_id: info.id.clone(),
+            dry_run: true,
+        }
+    }
+    ensure_game_dirs(cfg, game.slug)?
+    let copied: u64 = 0
+    for rel in rels {
+        let source = "${files_root}/${rel}"
+        if (from_remote) {
+            let target = "${game_latest_dir(cfg, game.slug)}/${rel}"
+            sv_ensure_parent(target)?
+            let _ = std.sys.Fs.copy_file(source, target)?
+            copied += 1
+        } else {
+            let mapped = sv_local_path_for(game, rel)
+            if (mapped is .Some(target)) {
+                sv_ensure_parent(target)?
+                let _ = std.sys.Fs.copy_file(source, target)?
+                copied += 1
+            }
+        }
+    }
+    let local_after = sv_local_records(cfg, game)
+    let remote_after = sv_remote_records(cfg, game.slug)
+    let files = sv_synced_baseline(local_after.view_of(), remote_after.view_of())
+    let state = SyncState {
+        slug: game.slug.clone(),
+        synced_at: now.clone(),
+        files: files,
+    }
+    save_state(cfg, state)?
+    let updated = game.clone()
+    updated.last_synced_at = now.clone()
+    updated.last_sync_note = "restored snapshot ${info.id}"
+    save_game(cfg, updated)?
+    let _ = rebuild_registry(cfg)?
+    let pushed = if (from_remote) { copied } else { 0 }
+    let pulled = if (from_remote) { 0 } else { copied }
+    let message = "restored ${copied} files from ${info.id}"
+    SyncResult {
+        slug: game.slug.clone(),
+        ok: true,
+        message: message,
+        pushed: pushed,
+        pulled: pulled,
+        conflicts: 0,
+        snapshot_id: info.id.clone(),
+        dry_run: false,
+    }
+}
+
+pub fn restore_snapshot(cfg: Config, game: Game, snapshot_id: str, dry_run: bool) -> SyncResult needs { std.sys.Fs, std.sys.Clock } {
+    let now = utc_timestamp_now()
+    let slug = game.slug.clone()
+    let found = sv_find_snapshot(cfg, game.slug, snapshot_id)
+    let info = match found {
+        .Some(v) => v,
+        .None => {
+            let missing = SyncResult {
+                slug: slug.clone(),
+                ok: false,
+                message: "snapshot not found",
+                pushed: 0,
+                pulled: 0,
+                conflicts: 0,
+                snapshot_id: snapshot_id.clone(),
+                dry_run: dry_run,
+            }
+            if (!dry_run) {
+                append_activity(cfg, ActivityEvent {
+                    timestamp: now.clone(),
+                    action: "restore",
+                    slug: slug.clone(),
+                    status: "error",
+                    detail: "snapshot not found".clone(),
+                })
+            }
+            return missing
+        }
+    }
+    let res = sv_restore_snapshot(cfg, game, info, dry_run, now.clone()) catch {
+        std.sys.IoError { .. } => SyncResult {
+            slug: slug.clone(),
+            ok: false,
+            message: "restore io error",
+            pushed: 0,
+            pulled: 0,
+            conflicts: 0,
+            snapshot_id: snapshot_id.clone(),
+            dry_run: dry_run,
+        }
+    }
+    if (!dry_run) {
+        append_activity(cfg, ActivityEvent {
+            timestamp: now.clone(),
+            action: "restore",
+            slug: res.slug.clone(),
+            status: if (res.ok) { "ok" } else { "error" },
+            detail: res.message.clone(),
+        })
+    }
+    res
+}
+
+priv fn sv_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn sv_strip_ext(name: str) -> str {
+    let idx = std.text.rfind(name, ".") catch { _ => return name.clone() }
+    if (idx == 0) {
+        return name.clone()
+    }
+    name[0..idx].clone()
+}
+
+priv fn sv_try_copy_file(source: str, target: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(target) catch { _ => return false }
+    if (parent.len() > 0) {
+        std.sys.Fs.make_dir_all(parent) catch { _ => return false }
+    }
+    let _ = std.sys.Fs.copy_file(source, target) catch { _ => return false }
+    true
+}
+
+priv fn sv_vec_has(xs: [str], want: str) -> bool {
+    for x in xs {
+        if (x == want) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn migrate_source(cfg: Config, from_dir: str, dry_run: bool) -> MigrationReport needs { std.sys.Fs, std.sys.Clock } {
+    let now = utc_timestamp_now()
+    let report = MigrationReport {
+        from_dir: from_dir.clone(),
+        dry_run: dry_run,
+        copied: 0,
+        skipped: 0,
+        failed: 0,
+        items: [],
+    }
+    let work: Vec<(str, str, str, str, bool)> = []
+    let entries = std.sys.Fs.list(from_dir) catch { _ => return report }
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) {
+            let title = e.name.clone()
+            let slug = slugify(title)
+            let dir_path = "${from_dir}/${e.name}"
+            let rels = sv_rel_files(dir_path)
+            for rel in rels {
+                if (is_save_ignored(rel, cfg.ignore_globs.view_of())) {
+                    continue
+                }
+                let is_arch = is_archive_name(rel)
+                let target = if (is_arch) { "${game_archive_dir(cfg, slug)}/${rel}" } else { "${game_latest_dir(cfg, slug)}/${rel}" }
+                let source = "${dir_path}/${rel}"
+                work.push((source, target, slug.clone(), title.clone(), is_arch))
+            }
+        } else if (e.kind is std.sys.FileKind.File) {
+            let fname = e.name.clone()
+            if (is_save_ignored(fname, cfg.ignore_globs.view_of())) {
+                continue
+            }
+            let is_arch = is_archive_name(fname)
+            let title = if (is_arch) { sv_strip_ext(fname) } else { fname.clone() }
+            let slug = slugify(title)
+            let target = if (is_arch) { "${game_archive_dir(cfg, slug)}/${fname}" } else { "${game_latest_dir(cfg, slug)}/${fname}" }
+            let source = "${from_dir}/${fname}"
+            work.push((source, target, slug, title, is_arch))
+        }
+    }
+    for entry in move work {
+        let (source, target, slug, title, is_arch) = entry
+        let data_opt = sv_read_bytes(source)
+        let data = match data_opt {
+            .Some(d) => d,
+            .None => {
+                report.failed += 1
+                report.items.push(MigrationItem {
+                    source_path: source,
+                    target_path: target,
+                    slug: slug,
+                    title: title,
+                    is_archive: is_arch,
+                    size_bytes: 0,
+                    sha256: "",
+                    status: "failed",
+                })
+                continue
+            }
+        }
+        let size = data.len()
+        let hash = sv_sha256_hex(data.view_of())
+        let target_exists = std.sys.Fs.exists(target) catch { _ => false }
+        let same = false
+        if (target_exists) {
+            let tdata_opt = sv_read_bytes(target)
+            if (tdata_opt is .Some(tdata)) {
+                if (tdata.len() == size) {
+                    let thash = sv_sha256_hex(tdata.view_of())
+                    if (thash == hash) {
+                        same = true
+                    }
+                }
+            }
+        }
+        let status = "planned"
+        if (same) {
+            status = "skipped"
+            report.skipped += 1
+        } else if (!dry_run) {
+            if (sv_try_copy_file(source, target)) {
+                status = "copied"
+                report.copied += 1
+            } else {
+                status = "failed"
+                report.failed += 1
+            }
+        }
+        report.items.push(MigrationItem {
+            source_path: source,
+            target_path: target,
+            slug: slug,
+            title: title,
+            is_archive: is_arch,
+            size_bytes: size,
+            sha256: hash,
+            status: status,
+        })
+    }
+    if (!dry_run) {
+        let slugs: Vec<str> = []
+        for it in report.items {
+            if (it.status == "copied" || it.status == "skipped") {
+                if (!sv_vec_has(slugs.view_of(), it.slug)) {
+                    slugs.push(it.slug.clone())
+                }
+            }
+        }
+        for slug in slugs {
+            let mpath = game_manifest_path(cfg, slug)
+            let manifest_exists = std.sys.Fs.exists(mpath) catch { _ => true }
+            if (!manifest_exists) {
+                let title = sv_title_for_slug(report.items.view_of(), slug)
+                let archives: Vec<ArchiveEntry> = []
+                for it in report.items {
+                    if (it.slug == slug && it.is_archive) {
+                        archives.push(ArchiveEntry {
+                            filename: path_basename(it.target_path),
+                            origin: it.source_path.clone(),
+                            size_bytes: it.size_bytes,
+                            sha256: it.sha256.clone(),
+                            migrated_at: now.clone(),
+                        })
+                    }
+                }
+                let game = Game {
+                    slug: slug.clone(),
+                    title: title,
+                    platform: .Archive,
+                    mode: .ArchiveOnly,
+                    live_paths: [],
+                    prefix: "",
+                    executable: "",
+                    cover_path: "",
+                    engine: "",
+                    steam_appid: "",
+                    notes: "migrated from ${from_dir}",
+                    tags: [],
+                    archives: archives,
+                    onboarded_at: now.clone(),
+                    last_synced_at: "",
+                    last_sync_note: "",
+                }
+                save_game(cfg, game) catch { _ => () }
+            }
+        }
+    }
+    report
+}
+
+priv fn sv_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(data)
+}
+
+priv fn sv_title_for_slug(items: [MigrationItem], slug: str) -> str {
+    for it in items {
+        if (it.slug == slug) {
+            return it.title.clone()
+        }
+    }
+    slug.clone()
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sha256sum")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    let line = out.stdout.trim()
+    let parts = line.split(" ")
+    if (parts.len() == 0) {
+        return ""
+    }
+    parts[0].clone()
+}

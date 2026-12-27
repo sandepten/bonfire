@@ -1,0 +1,244 @@
+namespace bonfire
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+pub fn expand_path(path: str, home: str) -> str {
+    if (path == "~") {
+        return home.clone()
+    }
+    if (path.starts_with("~/")) {
+        return "${home}${path[1..]}"
+    }
+    path.clone()
+}
+
+pub fn load_config(home: str) -> Config needs { std.sys.Fs } {
+    let path = config_file_path(home)
+    let text = std.sys.Fs.read_text(path) catch { _ => return default_config(home) }
+    let cfg = std.json.decode<Config>(text) catch { _ => return default_config(home) }
+    cfg
+}
+
+pub fn save_config(home: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${home}/.config/bonfire"
+    std.sys.Fs.make_dir_all(dir)?
+    let text = std.json.encode(cfg)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(config_file_path(home), bytes.view_of())?
+}
+
+pub fn is_drive_mounted(cfg: Config) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(cfg.cloud_root) catch { _ => false }) {
+        return true
+    }
+    let parent = std.path.parent(cfg.cloud_root) catch { _ => return false }
+    if (parent.len() == 0) {
+        return false
+    }
+    if (std.sys.Fs.exists(parent) catch { _ => false }) {
+        return true
+    }
+    let cur = parent
+    let i: u64 = 0
+    while (i < 6) {
+        let up = std.path.parent(cur) catch { _ => break }
+        if (up.len() == 0 || up == cur) {
+            break
+        }
+        cur = up
+        if (path_basename(cur) == "drive") {
+            if (std.sys.Fs.exists(cur) catch { _ => false }) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ensure_game_dirs(cfg: Config, slug: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(game_dir(cfg, slug))?
+    std.sys.Fs.make_dir_all(game_latest_dir(cfg, slug))?
+    std.sys.Fs.make_dir_all(game_snapshots_dir(cfg, slug))?
+    std.sys.Fs.make_dir_all(game_archive_dir(cfg, slug))?
+}
+
+pub fn load_game(cfg: Config, slug: str) -> Game needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(game_manifest_path(cfg, slug))?
+    std.json.decode<Game>(text)?
+}
+
+pub fn save_game(cfg: Config, game: Game) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(game_dir(cfg, game.slug))?
+    let text = std.json.encode(game)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(game_manifest_path(cfg, game.slug), bytes.view_of())?
+}
+
+priv fn sv_try_load_game(cfg: Config, slug: str) -> Option<Game> needs { std.sys.Fs } {
+    let path = game_manifest_path(cfg, slug)
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let game = std.json.decode<Game>(text) catch { _ => return .None }
+    .Some(game)
+}
+
+priv fn sv_compare_ci(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while (i < n) {
+        let ca = to_ascii_lower(a.byte(i))
+        let cb = to_ascii_lower(b.byte(i))
+        if (ca < cb) {
+            return .Less
+        }
+        if (ca > cb) {
+            return .Greater
+        }
+        i += 1
+    }
+    if (a.len() < b.len()) {
+        .Less
+    } else if (a.len() > b.len()) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sv_compare_str(a: str, b: str) -> bool {
+    match std.text.cmp(a, b) {
+        .Less => true
+        .Equal => false
+        .Greater => false
+    }
+}
+
+priv fn sv_sort_games(mut games: Vec<Game>) {
+    let i: u64 = 1
+    while (i < games.len()) {
+        let j = i
+        while (j > 0) {
+            let c = sv_compare_ci(games[j - 1].title, games[j].title)
+            let swap = match c {
+                .Greater => true
+                .Less => false
+                .Equal => sv_compare_str(games[j - 1].slug, games[j].slug)
+            }
+            if (!swap) {
+                break
+            }
+            games.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn list_games(cfg: Config) -> Vec<Game> needs { std.sys.Fs } {
+    let games: Vec<Game> = []
+    let root = "${cfg.cloud_root}/games"
+    let entries = std.sys.Fs.list(root) catch { _ => return games }
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) {
+            let loaded = sv_try_load_game(cfg, e.name)
+            if (loaded is .Some(g)) {
+                games.push(move g)
+            }
+        }
+    }
+    sv_sort_games(mut games)
+    games
+}
+
+pub fn delete_game_manifest(cfg: Config, slug: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (slug.len() == 0) {
+        return
+    }
+    if (slug == "." || slug == "..") {
+        return
+    }
+    if (slug.contains("/") || slug.contains("\\") || slug.contains("..")) {
+        return
+    }
+    std.sys.Fs.remove_tree(game_dir(cfg, slug))?
+}
+
+pub fn load_state(cfg: Config, slug: str) -> Option<SyncState> needs { std.sys.Fs } {
+    let path = game_state_path(cfg, slug)
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let state = std.json.decode<SyncState>(text) catch { _ => return .None }
+    .Some(state)
+}
+
+pub fn save_state(cfg: Config, state: SyncState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(game_dir(cfg, state.slug))?
+    let text = std.json.encode(state)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(game_state_path(cfg, state.slug), bytes.view_of())?
+}
+
+pub fn rebuild_registry(cfg: Config) -> Registry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let games = list_games(cfg)
+    let entries: Vec<RegistryEntry> = []
+    let latest: str = ""
+    for g in games {
+        entries.push(RegistryEntry {
+            slug: g.slug.clone(),
+            title: g.title.clone(),
+            platform: g.platform,
+            mode: g.mode,
+            archive_count: g.archives.len(),
+            last_synced_at: g.last_synced_at.clone(),
+        })
+        if (g.last_synced_at.len() > 0 && (latest.len() == 0 || sv_later(g.last_synced_at, latest))) {
+            latest = g.last_synced_at.clone()
+        }
+    }
+    let reg = Registry {
+        version: 1,
+        updated_at: latest,
+        cloud_root: cfg.cloud_root.clone(),
+        games: entries,
+    }
+    std.sys.Fs.make_dir_all(cfg.cloud_root)?
+    let text = std.json.encode(reg)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(registry_path(cfg), bytes.view_of())?
+    reg
+}
+
+priv fn sv_later(a: str, b: str) -> bool {
+    match std.text.cmp(a, b) {
+        .Greater => true
+        .Less => false
+        .Equal => false
+    }
+}
+
+pub fn load_activity(cfg: Config) -> Vec<ActivityEvent> needs { std.sys.Fs } {
+    let events: Vec<ActivityEvent> = []
+    let text = std.sys.Fs.read_text(activity_log_path(cfg)) catch { _ => return events }
+    let loaded = std.json.decode<Vec<ActivityEvent>>(text) catch { _ => return events }
+    loaded
+}
+
+pub fn append_activity(cfg: Config, event: ActivityEvent) needs { std.sys.Fs } {
+    let events = load_activity(cfg)
+    events.push(event.clone())
+    if (events.len() > 200) {
+        let start = events.len() - 200
+        let trimmed = events.slice(start, events.len())
+        events = trimmed
+    }
+    std.sys.Fs.make_dir_all(cfg.state_dir) catch { _ => return }
+    let text = std.json.encode(events)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(activity_log_path(cfg), bytes.view_of()) catch { _ => () }
+}
+
+pub fn utc_timestamp_now() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    std.time.format_civil(dt, "%Y-%m-%dT%H-%M-%SZ")
+}

@@ -1,0 +1,750 @@
+namespace bonfire
+
+@derive(std.Json)
+struct CliActionResult {
+    ok: bool
+    action: str
+    slug: str = ""
+    message: str = ""
+}
+
+@derive(std.Json)
+struct CliWrapResult {
+    slug: str
+    exit_code: u64 = 0
+    pre_ok: bool = false
+    post_ok: bool = false
+    message: str = ""
+}
+
+priv fn cli_out(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    cli_out("error: ${msg}\n")
+    1
+}
+
+priv fn cli_usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    cli_out("error: ${msg}\nRun 'bonfire help' for usage.\n")
+    2
+}
+
+priv fn cli_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cli_in_slice(xs: [str], want: str) -> bool {
+    for i in 0..xs.len() {
+        if (xs[i] == want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cli_join_list(xs: [str]) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if (i > 0) {
+            out.push(", ")
+        }
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn cli_refresh_registry(cfg: Config) needs { std.sys.Fs } {
+    let _ = rebuild_registry(cfg) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn cli_usage_text() -> str {
+    let text = "Bonfire - game save sync vault\n"
+    text.push("\n")
+    text.push("Usage: bonfire [--json] <command> [options]\n")
+    text.push("\n")
+    text.push("Commands:\n")
+    text.push("  list\n")
+    text.push("  status [<slug>]\n")
+    text.push("  add --slug <slug> --title <title> --live-path <path> [--live-path <path>...]\n")
+    text.push("      [--platform heroic|steam|linux|emulated|archive] [--mode copy|symlink|archive]\n")
+    text.push("      [--prefix <dir>] [--exe <path>] [--engine <name>] [--steam-appid <id>]\n")
+    text.push("      [--cover <path>] [--tag <tag>...] [--notes <text>]\n")
+    text.push("  remove <slug>\n")
+    text.push("  discover\n")
+    text.push("  onboard --name <title> [--exe <path>]\n")
+    text.push("  sync <slug>|--all [--direction auto|push|pull] [--dry-run]\n")
+    text.push("  snapshot <slug> [--label <text>] [--from-remote]\n")
+    text.push("  restore <slug> [--snapshot <id>] [--dry-run]\n")
+    text.push("  migrate --from <dir> [--dry-run] [--execute]\n")
+    text.push("  registry rebuild\n")
+    text.push("  config show\n")
+    text.push("  wrap --game <slug> -- <command...>\n")
+    text.push("  ui\n")
+    text.push("  help\n")
+    text.push("\n")
+    text.push("Global options:\n")
+    text.push("  --json     Print machine-readable JSON\n")
+    text
+}
+
+pub fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if (args[i] == flag) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_flag_value(args: [str], flag: str) -> Option<str> {
+    let prefix = "${flag}="
+    for i in 0..args.len() {
+        let a = args[i]
+        if (a == flag) {
+            if (i + 1 < args.len()) {
+                return .Some(args[i + 1].clone())
+            }
+            return .None
+        }
+        if (a.starts_with(prefix)) {
+            return .Some(a[prefix.len()..].clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_flag_values(args: [str], flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix = "${flag}="
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == flag) {
+            if (i + 1 < args.len()) {
+                out.push(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if (a.starts_with(prefix)) {
+            out.push(a[prefix.len()..].clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn parse_after_separator(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let found = false
+    for i in 0..args.len() {
+        if (found) {
+            out.push(args[i].clone())
+        } else if (args[i] == "--") {
+            found = true
+        }
+    }
+    out
+}
+
+pub fn first_positional(args: [str], start: u64, value_flags: [str]) -> Option<str> {
+    let i: u64 = start
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--") {
+            return .None
+        }
+        if (a.starts_with("-")) {
+            if (a.contains("=")) {
+                i += 1
+            } else if (cli_in_slice(value_flags, a)) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_platform(raw: str) -> Option<GamePlatform> {
+    let low = cli_lower(raw.trim())
+    if (low == "heroic") { return .Some(.Heroic) }
+    if (low == "steam") { return .Some(.Steam) }
+    if (low == "linux" || low == "native" || low == "linuxnative" || low == "linux-native") { return .Some(.LinuxNative) }
+    if (low == "emulated" || low == "emulation" || low == "wine" || low == "proton") { return .Some(.Emulated) }
+    if (low == "archive" || low == "archiveonly") { return .Some(.Archive) }
+    .None
+}
+
+pub fn parse_mode(raw: str) -> Option<SyncMode> {
+    let low = cli_lower(raw.trim())
+    if (low == "copy" || low == "copysync" || low == "copy-sync" || low == "sync") { return .Some(.CopySync) }
+    if (low == "symlink" || low == "symlinkstorage" || low == "symlink-storage" || low == "vault") { return .Some(.SymlinkStorage) }
+    if (low == "archive" || low == "archiveonly" || low == "archive-only") { return .Some(.ArchiveOnly) }
+    .None
+}
+
+pub fn parse_direction(raw: str) -> Option<SyncDirection> {
+    let low = cli_lower(raw.trim())
+    if (low == "auto") { return .Some(.Auto) }
+    if (low == "push" || low == "upload") { return .Some(.Push) }
+    if (low == "pull" || low == "download") { return .Some(.Pull) }
+    .None
+}
+
+priv fn cli_find_game(games: Vec<Game>, slug: str) -> Option<Game> {
+    for i in 0..games.len() {
+        if (games[i].slug == slug) {
+            return .Some(games[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cli_status_text(st: GameStatus) -> str {
+    let text = ""
+    text.push("${st.title} (${st.slug})\n")
+    text.push("  status: ${status_label(st.kind)}\n")
+    text.push("  local: ${st.local_files} files, ${format_bytes(st.local_bytes)}\n")
+    text.push("  remote: ${st.remote_files} files, ${format_bytes(st.remote_bytes)}\n")
+    text.push("  archives: ${st.archive_count} (${format_bytes(st.archive_bytes)}), snapshots: ${st.snapshot_count}, conflicts: ${st.conflict_count}\n")
+    if (!st.summary.is_empty()) {
+        text.push("  summary: ${st.summary}\n")
+    }
+    text
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    if (args.len() == 0) {
+        cli_out(cli_usage_text())
+        return 2
+    }
+    let cmd = args[0]
+    if (cmd == "help" || cmd == "--help" || cmd == "-h" || has_flag(args, "--help") || has_flag(args, "-h")) {
+        cli_out(cli_usage_text())
+        return 0
+    }
+    let json = has_flag(args, "--json")
+    let home = home_dir()
+    let cfg = load_config(home)
+
+    if (cmd == "list") {
+        let games = list_games(cfg)
+        if (json) {
+            cli_out("${std.json.encode(games.clone())}\n")
+            return 0
+        }
+        if (games.len() == 0) {
+            cli_out("No games configured.\n")
+            return 0
+        }
+        let text = ""
+        for i in 0..games.len() {
+            let g = games[i]
+            let st = inspect_game_status(cfg, g)
+            text.push("${g.slug}\t${g.title}\t${platform_label(g.platform)}\t${status_label(st.kind)}\t${format_bytes(st.local_bytes)}\n")
+        }
+        cli_out(text)
+        return 0
+    }
+
+    if (cmd == "status") {
+        let slug_opt = first_positional(args, 1, [])
+        if (slug_opt is .Some(slug_raw)) {
+            let slug = slug_raw.trim()
+            let games = list_games(cfg)
+            match cli_find_game(games, slug) {
+                .Some(game) => {
+                    let st = inspect_game_status(cfg, game)
+                    if (json) {
+                        cli_out("${std.json.encode(st.clone())}\n")
+                    } else {
+                        cli_out(cli_status_text(st))
+                    }
+                    return 0
+                }
+                .None => return cli_error("game not found: $slug"),
+            }
+        }
+        let games = list_games(cfg)
+        let statuses: Vec<GameStatus> = []
+        for i in 0..games.len() {
+            statuses.push(inspect_game_status(cfg, games[i]))
+        }
+        if (json) {
+            cli_out("${std.json.encode(statuses.clone())}\n")
+            return 0
+        }
+        if (statuses.len() == 0) {
+            cli_out("No games configured.\n")
+            return 0
+        }
+        let text = ""
+        for i in 0..statuses.len() {
+            text.push(cli_status_text(statuses[i]))
+            if (i + 1 < statuses.len()) {
+                text.push("\n")
+            }
+        }
+        cli_out(text)
+        return 0
+    }
+
+    if (cmd == "add") {
+        let slug_opt = parse_flag_value(args, "--slug")
+        let title_opt = parse_flag_value(args, "--title")
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("add requires --slug") }
+        let .Some(title_raw) = title_opt else { return cli_usage_error("add requires --title") }
+        let slug = slug_raw.trim()
+        let title = title_raw.trim()
+        if (slug.is_empty() || title.is_empty()) {
+            return cli_usage_error("--slug and --title cannot be empty")
+        }
+        let live_raws = parse_flag_values(args, "--live-path")
+        if (live_raws.len() == 0) {
+            return cli_usage_error("add requires at least one --live-path")
+        }
+        let live_paths: Vec<LivePathSpec> = []
+        for i in 0..live_raws.len() {
+            let raw_path = live_raws[i].trim()
+            if (raw_path.is_empty()) {
+                return cli_usage_error("--live-path cannot be empty")
+            }
+            live_paths.push(LivePathSpec { path: expand_path(raw_path, home), label: "saves", subpath: "" })
+        }
+        let platform: GamePlatform = .LinuxNative
+        let platform_opt = parse_flag_value(args, "--platform")
+        if (platform_opt is .Some(p_raw)) {
+            match parse_platform(p_raw) {
+                .Some(p) => { platform = p }
+                .None => { return cli_usage_error("invalid platform: ${p_raw}") }
+            }
+        }
+        let mode: SyncMode = .CopySync
+        let mode_opt = parse_flag_value(args, "--mode")
+        if (mode_opt is .Some(m_raw)) {
+            match parse_mode(m_raw) {
+                .Some(m) => { mode = m }
+                .None => { return cli_usage_error("invalid mode: ${m_raw}") }
+            }
+        }
+        let prefix_raw = parse_flag_value(args, "--prefix") ?? ""
+        let prefix = if (prefix_raw.is_empty()) { "" } else { expand_path(prefix_raw, home) }
+        let exe_raw = parse_flag_value(args, "--exe") ?? (parse_flag_value(args, "--executable") ?? "")
+        let executable = if (exe_raw.is_empty()) { "" } else { expand_path(exe_raw, home) }
+        let engine = parse_flag_value(args, "--engine") ?? ""
+        let steam_appid = parse_flag_value(args, "--steam-appid") ?? ""
+        let notes = parse_flag_value(args, "--notes") ?? ""
+        let cover = parse_flag_value(args, "--cover") ?? ""
+        let tags = parse_flag_values(args, "--tag")
+        let game = Game {
+            slug: slug.clone(),
+            title: title.clone(),
+            platform,
+            mode,
+            live_paths,
+            prefix,
+            executable,
+            cover_path: cover,
+            engine,
+            steam_appid,
+            notes,
+            tags,
+            archives: [],
+            onboarded_at: utc_timestamp_now(),
+            last_synced_at: "",
+            last_sync_note: "",
+        }
+        save_game(cfg, game) catch { std.sys.IoError { .. } => return cli_error("failed to save game: ${slug}") }
+        append_activity(cfg, ActivityEvent {
+            timestamp: utc_timestamp_now(),
+            action: "add",
+            slug: slug.clone(),
+            status: "ok",
+            detail: "added game",
+        })
+        cli_refresh_registry(cfg)
+        if (json) {
+            cli_out("${std.json.encode(game.clone())}\n")
+        } else {
+            cli_out("Added ${game.slug}: ${game.title} (${game.live_paths.len()} save paths)\n")
+        }
+        return 0
+    }
+
+    if (cmd == "remove") {
+        let slug_opt = first_positional(args, 1, [])
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("remove requires a game slug") }
+        let slug = slug_raw.trim()
+        if (slug.is_empty()) {
+            return cli_usage_error("remove requires a game slug")
+        }
+        let games = list_games(cfg)
+        if (cli_find_game(games, slug) is .None) {
+            return cli_error("game not found: ${slug}")
+        }
+        delete_game_manifest(cfg, slug) catch { std.sys.IoError { .. } => return cli_error("failed to remove game: ${slug}") }
+        append_activity(cfg, ActivityEvent {
+            timestamp: utc_timestamp_now(),
+            action: "remove",
+            slug: slug.clone(),
+            status: "ok",
+            detail: "removed game",
+        })
+        cli_refresh_registry(cfg)
+        if (json) {
+            cli_out("${std.json.encode(CliActionResult { ok: true, action: "remove", slug: slug.clone(), message: "removed" })}\n")
+        } else {
+            cli_out("Removed ${slug}.\n")
+        }
+        return 0
+    }
+
+    if (cmd == "discover") {
+        let games = list_games(cfg)
+        let cands = discover_games(cfg, games)
+        if (json) {
+            cli_out("${std.json.encode(cands.clone())}\n")
+            return 0
+        }
+        if (cands.len() == 0) {
+            cli_out("No games discovered.\n")
+            return 0
+        }
+        let text = ""
+        for i in 0..cands.len() {
+            let c = cands[i]
+            let managed = if (c.already_managed) { " [managed]" } else { "" }
+            text.push("${c.slug}\t${c.title}\t${platform_label(c.platform)}\t${c.confidence}${managed}\n")
+        }
+        cli_out(text)
+        return 0
+    }
+
+    if (cmd == "onboard") {
+        let name_opt = parse_flag_value(args, "--name")
+        let .Some(name_raw) = name_opt else { return cli_usage_error("onboard requires --name <title>") }
+        let name = name_raw.trim()
+        if (name.is_empty()) {
+            return cli_usage_error("--name cannot be empty")
+        }
+        let exe_raw = parse_flag_value(args, "--exe") ?? ""
+        let exe_hint = if (exe_raw.is_empty()) { "" } else { expand_path(exe_raw, home) }
+        match onboard_candidate(cfg, name, exe_hint) {
+            .Some(cand) => {
+                let game = Game {
+                    slug: cand.slug.clone(),
+                    title: cand.title.clone(),
+                    platform: cand.platform,
+                    mode: .CopySync,
+                    live_paths: cand.detected_paths.clone(),
+                    prefix: cand.prefix.clone(),
+                    executable: cand.executable.clone(),
+                    cover_path: cand.cover_path.clone(),
+                    engine: cand.engine.clone(),
+                    steam_appid: cand.steam_appid.clone(),
+                    notes: cand.notes.clone(),
+                    tags: [],
+                    archives: [],
+                    onboarded_at: utc_timestamp_now(),
+                    last_synced_at: "",
+                    last_sync_note: "",
+                }
+                save_game(cfg, game) catch { std.sys.IoError { .. } => return cli_error("failed to save game: ${cand.slug}") }
+                append_activity(cfg, ActivityEvent {
+                    timestamp: utc_timestamp_now(),
+                    action: "onboard",
+                    slug: game.slug.clone(),
+                    status: "ok",
+                    detail: "${game.live_paths.len()} save paths",
+                })
+                cli_refresh_registry(cfg)
+                if (json) {
+                    cli_out("${std.json.encode(game.clone())}\n")
+                } else {
+                    cli_out("Onboarded ${game.slug}: ${game.title} (${game.live_paths.len()} save paths)\n")
+                }
+                return 0
+            }
+            .None => return cli_error("no candidate found for: ${name}"),
+        }
+    }
+
+    if (cmd == "sync") {
+        let direction: SyncDirection = .Auto
+        let dir_opt = parse_flag_value(args, "--direction")
+        if (dir_opt is .Some(d_raw)) {
+            match parse_direction(d_raw) {
+                .Some(d) => { direction = d }
+                .None => { return cli_usage_error("invalid direction: ${d_raw}") }
+            }
+        }
+        let dry_run = has_flag(args, "--dry-run")
+        let all = has_flag(args, "--all")
+        let flags: Vec<str> = ["--direction"]
+        let slug_opt = first_positional(args, 1, flags)
+        if (!all && slug_opt.is_none()) {
+            return cli_usage_error("sync requires a game slug or --all")
+        }
+        if (all) {
+            let games = list_games(cfg)
+            if (games.len() == 0) {
+                cli_out("No games configured.\n")
+                return 0
+            }
+            let results: Vec<SyncResult> = []
+            let any_fail = false
+            for i in 0..games.len() {
+                let res = execute_sync(cfg, games[i], direction, dry_run)
+                if (!res.ok) {
+                    any_fail = true
+                }
+                results.push(res)
+            }
+            if (!dry_run) {
+                cli_refresh_registry(cfg)
+            }
+            if (json) {
+                cli_out("${std.json.encode(results.clone())}\n")
+            } else {
+                let text = ""
+                for i in 0..results.len() {
+                    text.push("${results[i].slug}: ${results[i].message}\n")
+                }
+                cli_out(text)
+            }
+            if (any_fail) { return 1 } else { return 0 }
+        }
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("sync requires a game slug or --all") }
+        let slug = slug_raw.trim()
+        let games = list_games(cfg)
+        match cli_find_game(games, slug) {
+            .Some(game) => {
+                let res = execute_sync(cfg, game, direction, dry_run)
+                if (!dry_run) {
+                    cli_refresh_registry(cfg)
+                }
+                if (json) {
+                    cli_out("${std.json.encode(res.clone())}\n")
+                } else {
+                    cli_out("${res.slug}: ${res.message}\n")
+                }
+                if (res.ok) { return 0 } else { return 1 }
+            }
+            .None => return cli_error("game not found: ${slug}"),
+        }
+    }
+
+    if (cmd == "snapshot") {
+        let flags: Vec<str> = ["--label"]
+        let slug_opt = first_positional(args, 1, flags)
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("snapshot requires a game slug") }
+        let slug = slug_raw.trim()
+        let label = parse_flag_value(args, "--label") ?? ""
+        let from_remote = has_flag(args, "--from-remote")
+        let games = list_games(cfg)
+        match cli_find_game(games, slug) {
+            .Some(game) => {
+                let info = create_snapshot(cfg, game, label, from_remote) catch {
+                    std.sys.IoError { .. } => return cli_error("snapshot failed for: ${slug}"),
+                }
+                append_activity(cfg, ActivityEvent {
+                    timestamp: utc_timestamp_now(),
+                    action: "snapshot",
+                    slug: slug.clone(),
+                    status: "ok",
+                    detail: info.id.clone(),
+                })
+                if (json) {
+                    cli_out("${std.json.encode(info.clone())}\n")
+                } else {
+                    cli_out("Snapshot ${info.id} for ${slug} (${info.file_count} files, ${format_bytes(info.total_bytes)})\n")
+                }
+                return 0
+            }
+            .None => return cli_error("game not found: ${slug}"),
+        }
+    }
+
+    if (cmd == "restore") {
+        let flags: Vec<str> = ["--snapshot"]
+        let slug_opt = first_positional(args, 1, flags)
+        let .Some(slug_raw) = slug_opt else { return cli_usage_error("restore requires a game slug") }
+        let slug = slug_raw.trim()
+        let dry_run = has_flag(args, "--dry-run")
+        let snapshot_id = parse_flag_value(args, "--snapshot") ?? ""
+        let games = list_games(cfg)
+        match cli_find_game(games, slug) {
+            .Some(game) => {
+                let target_id = snapshot_id
+                if (target_id.is_empty()) {
+                    let snaps = list_snapshots(cfg, slug)
+                    if (snaps.len() == 0) {
+                        return cli_error("no snapshots found for: ${slug}")
+                    }
+                    target_id = snaps[0].id.clone()
+                }
+                let res = restore_snapshot(cfg, game, target_id, dry_run)
+                if (json) {
+                    cli_out("${std.json.encode(res.clone())}\n")
+                } else {
+                    cli_out("${res.slug}: ${res.message}\n")
+                }
+                if (res.ok) { return 0 } else { return 1 }
+            }
+            .None => return cli_error("game not found: ${slug}"),
+        }
+    }
+
+    if (cmd == "migrate") {
+        let from_opt = parse_flag_value(args, "--from")
+        let .Some(from_raw) = from_opt else { return cli_usage_error("migrate requires --from <dir>") }
+        let from_trimmed = from_raw.trim()
+        if (from_trimmed.is_empty()) {
+            return cli_usage_error("--from cannot be empty")
+        }
+        if (has_flag(args, "--execute") && has_flag(args, "--dry-run")) {
+            return cli_usage_error("use either --dry-run or --execute")
+        }
+        let dry_run = !has_flag(args, "--execute")
+        let from_dir = expand_path(from_trimmed, home)
+        let report = migrate_source(cfg, from_dir, dry_run)
+        if (!dry_run) {
+            cli_refresh_registry(cfg)
+            append_activity(cfg, ActivityEvent {
+                timestamp: utc_timestamp_now(),
+                action: "migrate",
+                slug: "",
+                status: if (report.failed == 0) { "ok" } else { "error" },
+                detail: "${report.copied} copied, ${report.skipped} skipped, ${report.failed} failed",
+            })
+        }
+        if (json) {
+            cli_out("${std.json.encode(report.clone())}\n")
+        } else {
+            let mode = if (dry_run) { "Dry-run" } else { "Executed" }
+            cli_out("${mode} migration from ${report.from_dir}: ${report.copied} copied, ${report.skipped} skipped, ${report.failed} failed\n")
+        }
+        if (report.failed == 0) { return 0 } else { return 1 }
+    }
+
+    if (cmd == "registry") {
+        let sub = first_positional(args, 1, []) ?? ""
+        if (sub != "rebuild") {
+            return cli_usage_error("unknown registry command: ${sub}")
+        }
+        let reg = rebuild_registry(cfg) catch { std.sys.IoError { .. } => return cli_error("failed to rebuild registry") }
+        append_activity(cfg, ActivityEvent {
+            timestamp: utc_timestamp_now(),
+            action: "registry",
+            slug: "",
+            status: "ok",
+            detail: "rebuild",
+        })
+        if (json) {
+            cli_out("${std.json.encode(reg.clone())}\n")
+        } else {
+            cli_out("Registry rebuilt: ${reg.games.len()} games.\n")
+        }
+        return 0
+    }
+
+    if (cmd == "config") {
+        let sub = first_positional(args, 1, []) ?? ""
+        if (sub != "show") {
+            return cli_usage_error("unknown config command: ${sub}")
+        }
+        if (json) {
+            cli_out("${std.json.encode(cfg.clone())}\n")
+        } else {
+            let text = ""
+            text.push("cloud_root: ${cfg.cloud_root}\n")
+            text.push("local_vault: ${cfg.local_vault}\n")
+            text.push("heroic_config: ${cfg.heroic_config}\n")
+            text.push("steam_root: ${cfg.steam_root}\n")
+            text.push("state_dir: ${cfg.state_dir}\n")
+            text.push("games_roots: ${cli_join_list(cfg.games_roots)}\n")
+            text.push("max_snapshots: ${cfg.max_snapshots}\n")
+            text.push("ignore_globs: ${cli_join_list(cfg.ignore_globs)}\n")
+            cli_out(text)
+        }
+        return 0
+    }
+
+    if (cmd == "wrap") {
+        let game_opt = parse_flag_value(args, "--game")
+        let .Some(game_slug_raw) = game_opt else { return cli_usage_error("wrap requires --game <slug>") }
+        let slug = game_slug_raw.trim()
+        let cmd_args = parse_after_separator(args)
+        if (cmd_args.len() == 0) {
+            return cli_usage_error("wrap requires a command after --")
+        }
+        let games = list_games(cfg)
+        match cli_find_game(games, slug) {
+            .Some(game) => {
+                let command: Vec<str> = cmd_args.clone()
+                let pre = execute_sync(cfg, game, .Pull, false)
+                if (!pre.ok) {
+                    if (json) {
+                        cli_out("${std.json.encode(CliWrapResult { slug: slug.clone(), exit_code: 1, pre_ok: false, post_ok: false, message: pre.message.clone() })}\n")
+                    } else {
+                        cli_out("pre-sync failed for ${slug}: ${pre.message}\n")
+                    }
+                    return 1
+                }
+                if (!json) {
+                    cli_out("pre-sync ${slug}: ${pre.message}\n")
+                }
+                let proc_cmd = std.sys.command(command[0])
+                for i in 1..command.len() {
+                    proc_cmd.args.push(command[i].clone())
+                }
+                proc_cmd.stdout = .Inherit
+                proc_cmd.stderr = .Inherit
+                let output = std.sys.Process.run_status(proc_cmd) catch {
+                    std.sys.IoError { .. } => return cli_error("failed to run command: ${command[0]}"),
+                }
+                let exit_code: u8 = match output.status {
+                    .Code { code } => code,
+                    .Signal { .. } => 1,
+                    .Unknown => 1,
+                }
+                let post = execute_sync(cfg, game, .Push, false)
+                cli_refresh_registry(cfg)
+                append_activity(cfg, ActivityEvent {
+                    timestamp: utc_timestamp_now(),
+                    action: "wrap",
+                    slug: slug.clone(),
+                    status: if (exit_code == 0 && post.ok) { "ok" } else { "error" },
+                    detail: "exit ${exit_code}",
+                })
+                if (json) {
+                    cli_out("${std.json.encode(CliWrapResult { slug: slug.clone(), exit_code: exit_code.to_u64(), pre_ok: true, post_ok: post.ok, message: post.message.clone() })}\n")
+                } else {
+                    cli_out("post-sync ${slug}: ${post.message}\n")
+                }
+                if (exit_code != 0) {
+                    return exit_code
+                } else if (!post.ok) {
+                    return 1
+                } else {
+                    return 0
+                }
+            }
+            .None => return cli_error("game not found: ${slug}"),
+        }
+    }
+
+    cli_usage_error("unknown command: ${cmd}")
+}

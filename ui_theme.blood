@@ -1,0 +1,385 @@
+// Bonfire desktop look: Heroic-inspired dark palette, faceted geometric cover art,
+// brand mark painting, status/filter helpers, and the copyable onboarding snippet.
+namespace bonfire
+
+/// Sidebar width in points for the 1280 x 800 dark desktop window.
+pub const SIDEBAR_W: f32 = 230.0
+/// Content pane horizontal padding in points.
+pub const CONTENT_PAD: f32 = 28.0
+/// Gap between library poster cards in points.
+pub const CARD_GAP: f32 = 16.0
+
+/// Heroic-inspired dark palette shared by every bonfire UI view.
+pub struct Palette {
+    pub canvas: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub card: ui.Color
+    pub card_hover: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    pub muted: ui.Color
+    pub synced: ui.Color
+    pub modified: ui.Color
+    pub conflict: ui.Color
+    pub archived: ui.Color
+}
+
+pub fn palette() -> Palette {
+    Palette {
+        canvas: ui.Color.from_rgb(0x12141au32, 1.0)
+        sidebar: ui.Color.from_rgb(0x181b23u32, 1.0)
+        surface: ui.Color.from_rgb(0x1f232eu32, 1.0)
+        card: ui.Color.from_rgb(0x232835u32, 1.0)
+        card_hover: ui.Color.from_rgb(0x2b3142u32, 1.0)
+        border: ui.Color.from_rgb(0x30374au32, 1.0)
+        accent: ui.Color.from_rgb(0x3b82f6u32, 1.0)
+        accent_hover: ui.Color.from_rgb(0x5b9dffu32, 1.0)
+        accent_pressed: ui.Color.from_rgb(0x2563ebu32, 1.0)
+        text: ui.Color.from_rgb(0xf3f4f6u32, 1.0)
+        text_secondary: ui.Color.from_rgb(0x9ca3afu32, 1.0)
+        muted: ui.Color.from_rgb(0x6b7280u32, 1.0)
+        synced: ui.Color.from_rgb(0x22c55eu32, 1.0)
+        modified: ui.Color.from_rgb(0xf59e0bu32, 1.0)
+        conflict: ui.Color.from_rgb(0xef4444u32, 1.0)
+        archived: ui.Color.from_rgb(0xa78bfau32, 1.0)
+    }
+}
+
+/// Accent color for a game sync status.
+pub fn status_color(kind: GameStatusKind) -> ui.Color {
+    let p = palette()
+    match kind {
+        .Synced => p.synced
+        .LocalNewer => p.modified
+        .CloudNewer => p.accent
+        .Conflict => p.conflict
+        .LocalOnly => p.modified
+        .CloudOnly => p.accent
+        .Archived => p.archived
+        .Missing => p.conflict
+        .NotConfigured => p.muted
+    }
+}
+
+/// Whether a status belongs in the Attention view.
+pub fn is_attention_kind(kind: GameStatusKind) -> bool {
+    match kind {
+        .LocalNewer | .CloudNewer | .Conflict | .Missing => true
+        _ => false
+    }
+}
+
+/// Whether a status passes the given Library filter chip.
+pub fn game_in_filter(kind: GameStatusKind, filter: LibraryFilter) -> bool {
+    match filter {
+        .All => true
+        .Synced => kind is .Synced
+        .Modified => kind is .LocalNewer | .CloudNewer | .LocalOnly | .CloudOnly
+        .Conflict => kind is .Conflict | .Missing
+        .Archived => kind is .Archived
+    }
+}
+
+/// One-line explanation of what a status means for the user.
+pub fn attention_hint(kind: GameStatusKind) -> str {
+    match kind {
+        .LocalNewer => "Local saves are newer than Drive."
+        .CloudNewer => "Drive has newer saves to pull."
+        .Conflict => "Local and Drive both changed since the last sync."
+        .Missing => "Save files are missing on both sides."
+        .LocalOnly => "Saves exist only on this machine."
+        .CloudOnly => "Saves exist only in Drive."
+        .Synced => "Local saves and Drive are in sync."
+        .Archived => "Legacy archive kept for reference."
+        .NotConfigured => "No live save path is configured yet."
+    }
+}
+
+/// ASCII case-insensitive substring test.
+pub fn contains_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let last = hn - nn
+    let i: u64 = 0
+    while i <= last {
+        let all = true
+        let j: u64 = 0
+        while j < nn {
+            if ui_lower_byte(haystack.byte(i + j)) != ui_lower_byte(needle.byte(j)) {
+                all = false
+                break
+            }
+            j += 1
+        }
+        if all {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ui_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn ui_upper_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+}
+
+priv fn ui_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ui_lower_byte(a.byte(i)) != ui_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ui_stopword(word: str) -> bool {
+    ui_eq_ci(word, "the")
+        || ui_eq_ci(word, "a")
+        || ui_eq_ci(word, "an")
+        || ui_eq_ci(word, "of")
+        || ui_eq_ci(word, "and")
+        || ui_eq_ci(word, "to")
+        || ui_eq_ci(word, "in")
+        || ui_eq_ci(word, "on")
+        || ui_eq_ci(word, "for")
+}
+
+/// Bold monogram painted over a game's faceted cover (two initials, or two letters for
+/// one-word titles; "BF" when the title has no ASCII letters/digits).
+pub fn monogram_for(title: str) -> str {
+    let picks = std.bytes.Bytes.new()
+    let sig_second: u8 = 0u8
+    let sig_seen = false
+    let n = title.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(title.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && is_ascii_alnum(title.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let word = title[start..i]
+            if !ui_stopword(word) {
+                if !sig_seen {
+                    sig_seen = true
+                    if start + 1u64 < i {
+                        sig_second = ui_upper_byte(title.byte(start + 1u64))
+                    }
+                }
+                if picks.len() < 2u64 {
+                    picks.push_byte(ui_upper_byte(title.byte(start)))
+                }
+            }
+        }
+    }
+    if picks.len() >= 2u64 {
+        return picks.to_str() catch { std.Malformed { .. } => "BF" }
+    }
+    if picks.len() == 1u64 {
+        if sig_second != 0u8 {
+            picks.push_byte(sig_second)
+            return picks.to_str() catch { std.Malformed { .. } => "BF" }
+        }
+        return picks.to_str() catch { std.Malformed { .. } => "BF" }
+    }
+    "BF"
+}
+
+/// Stable FNV-1a 64-bit hash of a game slug, seeding its cover facets.
+@overflow(wrap)
+pub fn cover_hash(slug: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..slug.len() {
+        h = h ^ slug.byte(i).to_u64()
+        h = h * 1099511628211u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@overflow(wrap)
+priv fn ui_mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Paints faceted geometric cover art for `seed` into the canvas `c` sized `w x h`
+/// (triangles for facets and shards, plus a few thin accent strokes).
+pub fn cover_paint(seed: u64, w: f32, h: f32, mut c: ui.canvas.Ctx) {
+    if !(w > 0.0) || !(h > 0.0) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return
+    }
+    let p = palette()
+    let s = if seed == 0u64 { 1u64 } else { seed }
+    let hue = s % 5u64
+    let sky = ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
+    let teal = ui.Color.srgb(45u8, 212u8, 191u8, 1.0)
+    let magenta = ui.Color.srgb(192u8, 132u8, 252u8, 1.0)
+    let (tint_a, tint_b, tint_c) = match hue {
+        0u64 => (p.accent, p.archived, sky)
+        1u64 => (p.archived, p.accent, magenta)
+        2u64 => (p.accent, teal, p.archived)
+        3u64 => (sky, p.accent, teal)
+        _ => (teal, p.accent, p.archived)
+    }
+    let base = p.canvas
+    let mid = p.surface
+
+    // Corner base so the whole cover is opaque even before the fan lands.
+    c.tri(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(0.0, h), ui.Color.over_srgb(base, tint_b, 0.10), ui.Color.over_srgb(base, tint_a, 0.24), ui.Color.over_srgb(base, tint_c, 0.08), 0u32)
+    c.tri(ui.canvas.Pt.new(w, 0.0), ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(0.0, h), ui.Color.over_srgb(base, tint_a, 0.20), ui.Color.over_srgb(base, tint_b, 0.32), ui.Color.over_srgb(base, tint_c, 0.12), 0u32)
+
+    // Seeded split points around the perimeter and focal point inside the rect.
+    let r = ui_mix64(s ^ 0x51e7a11u64)
+    let tx = 0.16 + ((r & 0xffu64).to_f32() / 255.0) * 0.46
+    let ry = 0.20 + (((r >> 8u64) & 0xffu64).to_f32() / 255.0) * 0.38
+    let bx = 0.50 + (((r >> 16u64) & 0xffu64).to_f32() / 255.0) * 0.38
+    let ly = 0.22 + (((r >> 24u64) & 0xffu64).to_f32() / 255.0) * 0.40
+    let fx = 0.26 + (((r >> 32u64) & 0xffu64).to_f32() / 255.0) * 0.48
+    let fy = 0.26 + (((r >> 40u64) & 0xffu64).to_f32() / 255.0) * 0.42
+
+    let focus = ui.canvas.Pt.new(w * fx, h * fy)
+    let pts: [ui.canvas.Pt; 8] = [
+        ui.canvas.Pt.new(0.0, 0.0),
+        ui.canvas.Pt.new(w * tx, 0.0),
+        ui.canvas.Pt.new(w, 0.0),
+        ui.canvas.Pt.new(w, h * ry),
+        ui.canvas.Pt.new(w, h),
+        ui.canvas.Pt.new(w * bx, h),
+        ui.canvas.Pt.new(0.0, h),
+        ui.canvas.Pt.new(0.0, h * ly),
+    ]
+
+    // Radial low-poly fan: eight gradient facets plus the corner base above.
+    let focus_ink = ui.Color.over_srgb(mid, tint_a, 0.42)
+    for i in 0..8u64 {
+        let j = (i + 1u64) % 8u64
+        let tint_i = match i % 3u64 {
+            0u64 => tint_a
+            1u64 => tint_b
+            _ => tint_c
+        }
+        let tint_j = match j % 3u64 {
+            0u64 => tint_a
+            1u64 => tint_b
+            _ => tint_c
+        }
+        let ti = 0.30 + (((i * 37u64 + s) % 23u64).to_f32() / 23.0) * 0.34
+        let tj = 0.28 + (((j * 29u64 + s) % 29u64).to_f32() / 29.0) * 0.36
+        c.tri(focus, pts[i], pts[j], focus_ink, ui.Color.over_srgb(mid, tint_i, ti), ui.Color.over_srgb(mid, tint_j, tj), 0u32)
+    }
+
+    // Two stronger diagonal shards break the radial symmetry into crystal faces.
+    c.tri(focus, pts[1], pts[3], ui.Color.over_srgb(mid, tint_b, 0.66), ui.Color.over_srgb(mid, tint_b, 0.80), ui.Color.over_srgb(mid, tint_a, 0.55), 0u32)
+    c.tri(focus, pts[5], pts[7], ui.Color.over_srgb(mid, tint_c, 0.62), ui.Color.over_srgb(mid, tint_c, 0.74), ui.Color.over_srgb(mid, tint_a, 0.48), 0u32)
+
+    // Facet seams and a diagonal highlight.
+    let seam = ui.canvas.StrokeStyle { width: 1.0, ink: p.text.with_alpha(0.16) }
+    c.line(focus, pts[2], seam)
+    c.line(focus, pts[4], seam)
+    c.line(focus, pts[6], seam)
+    let shine = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.over_srgb(mid, tint_a, 0.82).with_alpha(0.55), caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(w * 0.06, h * 0.84), ui.canvas.Pt.new(w * 0.94, h * 0.16), shine)
+    let edge = ui.canvas.StrokeStyle { width: 1.0, ink: p.text.with_alpha(0.12) }
+    c.line(ui.canvas.Pt.new(0.0, 0.5), ui.canvas.Pt.new(w, 0.5), edge)
+}
+
+/// Paints the faceted Bonfire brand mark: a blue/violet hexagon gem with a bold white V.
+pub fn brand_paint(size: f32, mut c: ui.canvas.Ctx) {
+    if !(size > 0.0) || !std.f32.is_finite(size) {
+        return
+    }
+    let p = palette()
+    let s = size
+    let center = ui.canvas.Pt.new(s * 0.5, s * 0.5)
+    let pts: [ui.canvas.Pt; 6] = [
+        ui.canvas.Pt.new(s * 0.5, s * 0.04),
+        ui.canvas.Pt.new(s * 0.90, s * 0.27),
+        ui.canvas.Pt.new(s * 0.90, s * 0.73),
+        ui.canvas.Pt.new(s * 0.5, s * 0.96),
+        ui.canvas.Pt.new(s * 0.10, s * 0.73),
+        ui.canvas.Pt.new(s * 0.10, s * 0.27),
+    ]
+    for i in 0..6u64 {
+        let j = (i + 1u64) % 6u64
+        let ink = match i {
+            0u64 => p.accent_hover
+            1u64 => p.accent
+            2u64 => p.accent_pressed
+            3u64 => p.accent
+            4u64 => p.archived
+            _ => p.accent_pressed
+        }
+        c.tri_solid(center, pts[i], pts[j], ink, 0u32)
+    }
+    let vst = ui.canvas.StrokeStyle { width: s * 0.09, ink: p.text, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(s * 0.34, s * 0.34), ui.canvas.Pt.new(s * 0.50, s * 0.66), vst)
+    c.line(ui.canvas.Pt.new(s * 0.50, s * 0.66), ui.canvas.Pt.new(s * 0.66, s * 0.34), vst)
+}
+
+/// Confidence pill color for a Discover candidate.
+pub fn confidence_color(conf: str) -> ui.Color {
+    let p = palette()
+    if contains_ci(conf, "high") {
+        p.synced
+    } else if contains_ci(conf, "low") {
+        p.muted
+    } else {
+        p.modified
+    }
+}
+
+/// Human label for a Discover candidate confidence string.
+pub fn confidence_label(conf: str) -> str {
+    if contains_ci(conf, "high") {
+        "High confidence"
+    } else if contains_ci(conf, "low") {
+        "Low confidence"
+    } else {
+        "Medium confidence"
+    }
+}
+
+/// Copyable Agent Onboarding + Heroic wrapper CLI snippet for a game.
+pub fn onboarding_snippet(game: Game, live_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# Bonfire agent onboarding\n")
+    b.push_str("bonfire --json discover\n")
+    b.push_str("bonfire add --slug \"")
+    b.push_str(game.slug)
+    b.push_str("\" --title \"")
+    b.push_str(game.title)
+    b.push_str("\" --live-path \"")
+    b.push_str(live_path)
+    b.push_str("\"\n")
+    b.push_str("bonfire sync \"")
+    b.push_str(game.slug)
+    b.push_str("\" --direction push\n")
+    b.push_str("# Heroic Wrapper field (auto pull before launch, push after)\n")
+    b.push_str("bonfire wrap --game \"")
+    b.push_str(game.slug)
+    b.push_str("\" --\n")
+    b.to_str() catch { std.Malformed { .. } => "# Bonfire agent onboarding" }
+}

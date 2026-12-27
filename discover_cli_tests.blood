@@ -1,0 +1,474 @@
+namespace bonfire
+
+priv fn dct_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { std.NotFound {} => return }
+    if (parent.len() > 0) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, content)?
+}
+
+priv fn dct_has(xs: [str], want: str) -> bool {
+    for i in 0..xs.len() {
+        if (xs[i] == want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dct_find(cands: [DiscoveryCandidate], slug: str) -> Option<DiscoveryCandidate> {
+    for i in 0..cands.len() {
+        if (cands[i].slug == slug) {
+            return .Some(cands[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn dct_cfg(root: str) -> Config {
+    Config {
+        cloud_root: "${root}/drive/GameSaves",
+        local_vault: "${root}/vault",
+        heroic_config: "${root}/.config/heroic",
+        steam_root: "${root}/steam",
+        state_dir: "${root}/state",
+        games_roots: ["${root}/games"],
+        max_snapshots: 10,
+        ignore_globs: default_ignore_globs(),
+    }
+}
+
+test "parse_heroic_library_json trims titles and skips uninstalled entries" {
+    let raw = r#"{"games":[
+        {"runner":"sideload","app_name":"app1","title":"  Test Game  ",
+         "install":{"executable":"/games/Test/Test.exe","platform":"Windows","is_dlc":false},
+         "folder_name":"/games/Test","art_cover":"https://cover.test/a.png",
+         "art_square":"https://cover.test/b.png","is_installed":true},
+        {"runner":"sideload","app_name":"app2","title":"Hidden Game",
+         "install":{"executable":"/games/Hidden/Hidden.exe"},"is_installed":false},
+        {"runner":"sideload","app_name":"app3","title":"   ","is_installed":true}
+    ]}"#
+    let cands = parse_heroic_library_json(raw)
+    assert cands.len() == 1
+    assert cands[0].slug == "test-game"
+    assert cands[0].title == "Test Game"
+    assert cands[0].platform == .Heroic
+    assert cands[0].executable == "/games/Test/Test.exe"
+    assert cands[0].cover_path == "https://cover.test/a.png"
+    assert cands[0].confidence == "high"
+    assert parse_heroic_library_json("not json").len() == 0
+    assert parse_heroic_library_json("{}").len() == 0
+    let fallback_cover = r#"{"games":[{"app_name":"a","title":"Fallback","art_square":"https://square.test/x.png"}]}"#
+    let fb = parse_heroic_library_json(fallback_cover)
+    assert fb.len() == 1
+    assert fb[0].cover_path == "https://square.test/x.png"
+}
+
+test "parse_heroic_game_prefix reads the app winePrefix" {
+    let raw = r#"{
+        "app1": {
+            "winePrefix": "/home/demo/Games/Heroic/Prefixes/My Game",
+            "wineVersion": {"bin": "/bin/proton", "name": "Proton", "type": "proton"},
+            "wineCrossoverBottle": ""
+        },
+        "version": "v0",
+        "explicit": true
+    }"#
+    assert parse_heroic_game_prefix(raw, "app1") == "/home/demo/Games/Heroic/Prefixes/My Game"
+    assert parse_heroic_game_prefix(raw, "missing") == ""
+    assert parse_heroic_game_prefix("{}", "app1") == ""
+    assert parse_heroic_game_prefix("not json", "app1") == ""
+    assert parse_heroic_game_prefix("", "app1") == ""
+}
+
+test "parse_steam_acf extracts appid name and installdir" {
+    let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"1030300\"\n\t\"Universe\"\t\t\"1\"\n\t\"name\"\t\t\"Hollow Knight: Silksong\"\n\t\"installdir\"\t\t\"Hollow Knight Silksong\"\n\t\"SizeOnDisk\"\t\t\"123\"\n}\n"
+    match parse_steam_acf(acf) {
+        .Some((appid, name, installdir)) => {
+            assert appid == "1030300"
+            assert name == "Hollow Knight: Silksong"
+            assert installdir == "Hollow Knight Silksong"
+        }
+        .None => assert false,
+    }
+    assert parse_steam_acf("\"AppState\"\n{\n\t\"appid\"\t\"1\"\n\t\"name\"\t\"Only Name\"\n}\n").is_none()
+    assert parse_steam_acf("garbage").is_none()
+    let empty = "\"AppState\"\n{\n\t\"appid\"\t\"1\"\n\t\"name\"\t\"\"\n\t\"installdir\"\t\"Dir\"\n}\n"
+    assert parse_steam_acf(empty).is_none()
+}
+
+test "detect_engine_hint recognizes engine and emulator markers" {
+    let empty: Vec<str> = []
+    assert detect_engine_hint("/games/SampleVisualNovel.exe", ["/prefix/drive_c/users/steamuser/AppData/Roaming/RenPy"]) == "Ren'Py"
+    assert detect_engine_hint("/games/Game-Win64-Shipping.exe", empty) == "Unreal"
+    assert detect_engine_hint("/games/Game/Game.exe", ["/p/drive_c/users/steamuser/AppData/Local/ProjectPBZ/Saved"]) == "Unreal"
+    assert detect_engine_hint("/games/Mini Motorways.exe", ["/p/drive_c/users/steamuser/AppData/LocalLow/Dinosaur Polo Club/Mini Motorways"]) == "Unity"
+    assert detect_engine_hint("/games/Game/UnityPlayer.dll", empty) == "Unity"
+    assert detect_engine_hint("/games/Game/Game.exe", ["/p/drive_c/users/steamuser/AppData/Roaming/Goldberg UplayEmu Saves"]) == "Goldberg Uplay"
+    assert detect_engine_hint("", ["/p/drive_c/users/steamuser/AppData/Roaming/GSE Saves"]) == "GSE/SteamEmu"
+    assert detect_engine_hint("/games/Game/Game.exe", ["/p/drive_c/users/steamuser/Documents/Rockstar Games/Red Dead Redemption 2"]) == "Rockstar"
+    assert detect_engine_hint("/games/Game/Game.exe", ["/p/drive_c/users/steamuser/AppData/Local/Ubisoft/Assassin's Creed"]) == "Ubisoft"
+    assert detect_engine_hint("/games/DELTARUNE/data.win", empty) == "GameMaker"
+    assert detect_engine_hint("/games/Unknown/Unknown.exe", ["/p/drive_c/users/steamuser/Saved Games"]) == ""
+}
+
+test "match_save_dirs_for_game matches title apostrophes numerals and exe acronym" {
+    let cands: Vec<str> = [
+        "/p/drive_c/users/steamuser/Documents/Rockstar Games/Red Dead Redemption 2",
+        "/p/drive_c/users/steamuser/AppData/LocalLow/Dinosaur Polo Club/Mini Motorways",
+        "/p/drive_c/users/steamuser/AppData/Roaming/RDR2",
+        "/p/drive_c/users/steamuser/Documents/Unrelated Game",
+    ]
+    let rdr = match_save_dirs_for_game("Red Dead Redemption 2", "/games/RDR2.exe", cands)
+    assert rdr.len() == 2
+    assert rdr[0].path == cands[0]
+    assert rdr[0].label == "saves"
+    assert rdr[1].path == cands[2]
+
+    let ac_cands: Vec<str> = ["/p/drive_c/users/steamuser/Documents/Assassin's Creed Black Flag Resynced"]
+    let ac = match_save_dirs_for_game("Assassins Creed Black Flag Resynced", "", ac_cands)
+    assert ac.len() == 1
+
+    let sched_cands: Vec<str> = ["/p/drive_c/users/steamuser/AppData/LocalLow/TVGS/Schedule I"]
+    let sched = match_save_dirs_for_game("Schedule 1", "", sched_cands)
+    assert sched.len() == 1
+
+    let pbz_cands: Vec<str> = [
+        "/p/drive_c/users/steamuser/AppData/Local/ProjectPBZ/Saved",
+        "/p/drive_c/users/steamuser/Documents/Other Game",
+    ]
+    let pbz = match_save_dirs_for_game("Phantom Blade Zero", "/games/Phantom Blade Zero/platform/steam/PBZ.exe", pbz_cands)
+    assert pbz.len() == 1
+    assert pbz[0].path == pbz_cands[0]
+
+    let none = match_save_dirs_for_game("Unknown Title", "/games/foo.exe", cands)
+    assert none.len() == 0
+    let empty_title: Vec<str> = ["/p/foo", "/p/foo"]
+    let dedup = match_save_dirs_for_game("Foo", "", empty_title)
+    assert dedup.len() == 1
+}
+
+test "scan_prefix_save_dirs finds expected saves and skips noise" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("svd-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let prefix = "${root}/prefix"
+        let user = "${prefix}/drive_c/users/steamuser"
+        dct_write("${user}/Saved Games/My Game/save.sav", "save")?
+        std.sys.Fs.make_dir_all("${user}/Saved Games/Empty")?
+        dct_write("${user}/Documents/My Games/Another Game/config.ini", "cfg")?
+        dct_write("${user}/Documents/Rockstar Games/RDR2/save.dat", "save")?
+        dct_write("${user}/Documents/Downloads/junk.txt", "junk")?
+        dct_write("${user}/AppData/LocalLow/Studio/Unity Game/Unity/save.dat", "save")?
+        dct_write("${user}/AppData/Local/GameLocal/Saved/save.sav", "save")?
+        dct_write("${user}/AppData/Local/Ubisoft/AC Game/save.dat", "save")?
+        dct_write("${user}/AppData/Local/Temp/junk.tmp", "junk")?
+        dct_write("${user}/AppData/Roaming/RenPy/MyRenpy-123/save.rpyc", "save")?
+        dct_write("${user}/AppData/Roaming/GSE Saves/settings/config.ini", "cfg")?
+        dct_write("${user}/AppData/Roaming/.sample/RDR2/save", "save")?
+        std.sys.Fs.make_dir_all("${user}/AppData/Roaming/Empty Folder")?
+
+        let dirs = scan_prefix_save_dirs(prefix, default_ignore_globs())
+        assert dct_has(dirs, "${user}/Saved Games/My Game")
+        assert dct_has(dirs, "${user}/Documents/My Games/Another Game")
+        assert dct_has(dirs, "${user}/Documents/Rockstar Games/RDR2")
+        assert dct_has(dirs, "${user}/AppData/LocalLow/Studio/Unity Game")
+        assert dct_has(dirs, "${user}/AppData/Local/GameLocal")
+        assert dct_has(dirs, "${user}/AppData/Local/Ubisoft/AC Game")
+        assert dct_has(dirs, "${user}/AppData/Roaming/RenPy/MyRenpy-123")
+        assert dct_has(dirs, "${user}/AppData/Roaming/GSE Saves")
+        assert dct_has(dirs, "${user}/AppData/Roaming/.sample/RDR2")
+        assert !dct_has(dirs, "${user}/Documents/Downloads")
+        assert !dct_has(dirs, "${user}/AppData/Local/Temp")
+        assert !dct_has(dirs, "${user}/AppData/Roaming/Empty Folder")
+
+        let game_dir = "${root}/game"
+        dct_write("${game_dir}/ULTRAKILL/Saves/slot1.sav", "save")?
+        dct_write("${game_dir}/ProjectPBZ/Saved/SaveGames/slot.sav", "save")?
+        dct_write("${game_dir}/_CommonRedist/cache/junk.txt", "junk")?
+        let gdirs = scan_game_save_dirs(game_dir, default_ignore_globs())
+        assert dct_has(gdirs, "${game_dir}/ULTRAKILL/Saves")
+        assert dct_has(gdirs, "${game_dir}/ProjectPBZ/Saved/SaveGames")
+        assert !dct_has(gdirs, "${game_dir}/ProjectPBZ/Saved")
+    }
+}
+
+test "discover_games finds heroic shared and isolated steam libraries and games root" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("svd-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let cfg = dct_cfg(root)
+
+        let lib_raw = std.text.replace(r#"{"games":[
+            {"runner":"sideload","app_name":"app1","title":"  Test Hero  ",
+             "install":{"executable":"__ROOT__/heroic-exes/Test Hero.exe"},
+             "art_cover":"https://cover.test/a.png","is_installed":true},
+            {"runner":"sideload","app_name":"app2","title":"Shared Quest",
+             "install":{"executable":"__ROOT__/heroic-exes/Shared Quest.exe"},"is_installed":true},
+            {"runner":"sideload","app_name":"app3","title":"Gone Game","is_installed":false}
+        ]}"#, "__ROOT__", root)
+        dct_write("${cfg.heroic_config}/sideload_apps/library.json", lib_raw)?
+        let app1_cfg = r#"{"app1":{"winePrefix":"__PREFIX__"},"version":"v0","explicit":true}"#
+        dct_write("${cfg.heroic_config}/GamesConfig/app1.json", std.text.replace(app1_cfg, "__PREFIX__", "${root}/prefixes/app1"))?
+
+        let app_prefix = "${root}/prefixes/app1"
+        let app_user = "${app_prefix}/drive_c/users/steamuser"
+        dct_write("${app_user}/Saved Games/Test Hero/save.sav", "save")?
+        dct_write("${app_user}/AppData/LocalLow/Studio/Test Hero/Unity/save.dat", "save")?
+
+        let shared_prefix = "${root}/Games/Heroic/Prefixes/shared"
+        let shared_user = "${shared_prefix}/drive_c/users/steamuser"
+        dct_write("${shared_user}/Documents/Shared Quest/save.dat", "save")?
+        dct_write("${shared_user}/Documents/Other Game/save.dat", "save")?
+
+        dct_write("${cfg.steam_root}/steamapps/appmanifest_123.acf", "\"AppState\"\n{\n\t\"appid\"\t\"123\"\n\t\"name\"\t\"Steam Quest\"\n\t\"installdir\"\t\"Steam Quest\"\n}\n")?
+        dct_write("${cfg.steam_root}/steamapps/common/Steam Quest/Steam Quest.exe", "exe")?
+        dct_write("${cfg.steam_root}/steamapps/common/Steam Quest/Saves/slot.sav", "save")?
+        dct_write("${cfg.steam_root}/steamapps/compatdata/123/pfx/drive_c/users/steamuser/Documents/Steam Quest/save.dat", "save")?
+        dct_write("${cfg.steam_root}/steamapps/appmanifest_456.acf", "\"AppState\"\n{\n\t\"appid\"\t\"456\"\n\t\"name\"\t\"Steam Linux Runtime 4.0\"\n\t\"installdir\"\t\"SteamLinuxRuntime_4\"\n}\n")?
+
+        let extra_lib = "${root}/steamlib"
+        let vdf_raw = std.text.replace("\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"__ROOT__/steam\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"__ROOT__/steamlib\"\n\t}\n}\n", "__ROOT__", root)
+        dct_write("${cfg.steam_root}/steamapps/libraryfolders.vdf", vdf_raw)?
+        dct_write("${extra_lib}/steamapps/appmanifest_789.acf", "\"AppState\"\n{\n\t\"appid\"\t\"789\"\n\t\"name\"\t\"Extra Steam Game\"\n\t\"installdir\"\t\"Extra Steam Game\"\n}\n")?
+        dct_write("${extra_lib}/steamapps/common/Extra Steam Game/Extra Steam Game.exe", "exe")?
+
+        dct_write("${root}/games/Storage Quest/bin/Storage Quest.exe", "exe")?
+        dct_write("${root}/games/Storage Quest/bin/UnityCrashHandler64.exe", "crash")?
+        dct_write("${root}/games/Storage Quest/Saves/slot.sav", "save")?
+        dct_write("${root}/games/Old Quest.zip", "zip")?
+        dct_write("${root}/games/game-saves/readme.txt", "save")?
+        dct_write("${root}/games/No Exe Folder/readme.txt", "nothing")?
+
+        let managed: Vec<Game> = [Game {
+            slug: "steam-quest",
+            title: "Steam Quest",
+            platform: .Steam,
+            mode: .CopySync,
+            live_paths: [],
+            prefix: "",
+            executable: "",
+            cover_path: "",
+            engine: "",
+            steam_appid: "",
+            notes: "",
+            tags: [],
+            archives: [],
+            onboarded_at: "",
+            last_synced_at: "",
+            last_sync_note: "",
+        }]
+        let cands = discover_games(cfg, managed)
+
+        assert dct_find(cands, "gone-game").is_none()
+        assert dct_find(cands, "steam-linux-runtime-4-0").is_none()
+        assert dct_find(cands, "no-exe-folder").is_none()
+
+        let hero_opt = dct_find(cands, "test-hero")
+        match hero_opt {
+            .Some(hero) => {
+                assert hero.title == "Test Hero"
+                assert hero.platform == .Heroic
+                assert hero.prefix == app_prefix
+                assert hero.executable == "${root}/heroic-exes/Test Hero.exe"
+                assert hero.cover_path == "https://cover.test/a.png"
+                assert hero.engine == "Unity"
+                assert hero.detected_paths.len() == 2
+                assert !hero.already_managed
+            }
+            .None => assert false,
+        }
+
+        let shared_opt = dct_find(cands, "shared-quest")
+        match shared_opt {
+            .Some(shared) => {
+                assert shared.prefix == shared_prefix
+                assert shared.detected_paths.len() == 1
+                assert shared.detected_paths[0].path == "${shared_user}/Documents/Shared Quest"
+            }
+            .None => assert false,
+        }
+
+        let steam_opt = dct_find(cands, "steam-quest")
+        match steam_opt {
+            .Some(steam) => {
+                assert steam.platform == .Steam
+                assert steam.steam_appid == "123"
+                assert steam.executable == "${cfg.steam_root}/steamapps/common/Steam Quest/Steam Quest.exe"
+                assert steam.detected_paths.len() >= 1
+                assert steam.already_managed
+            }
+            .None => assert false,
+        }
+
+        let extra_opt = dct_find(cands, "extra-steam-game")
+        match extra_opt {
+            .Some(extra) => {
+                assert extra.platform == .Steam
+                assert extra.steam_appid == "789"
+                assert extra.executable == "${extra_lib}/steamapps/common/Extra Steam Game/Extra Steam Game.exe"
+            }
+            .None => assert false,
+        }
+
+        let storage_opt = dct_find(cands, "storage-quest")
+        match storage_opt {
+            .Some(storage) => {
+                assert storage.platform == .Emulated
+                assert storage.executable == "${root}/games/Storage Quest/bin/Storage Quest.exe"
+                assert storage.detected_paths.len() == 1
+                assert storage.detected_paths[0].path == "${root}/games/Storage Quest/Saves"
+                assert storage.engine == ""
+            }
+            .None => assert false,
+        }
+
+        let archive_opt = dct_find(cands, "old-quest")
+        match archive_opt {
+            .Some(archive) => {
+                assert archive.platform == .Archive
+                assert archive.executable == "${root}/games/Old Quest.zip"
+            }
+            .None => assert false,
+        }
+
+        let onboarded = onboard_candidate(cfg, "Test Hero", "")
+        match onboarded {
+            .Some(c) => {
+                assert c.slug == "test-hero"
+                assert c.detected_paths.len() == 2
+            }
+            .None => assert false,
+        }
+        assert onboard_candidate(cfg, "Nonexistent Game", "").is_none()
+        let shared_onboard = onboard_candidate(cfg, "Shared Quest", "")
+        match shared_onboard {
+            .Some(c) => assert c.detected_paths.len() == 1,
+            .None => assert false,
+        }
+
+        dct_write("${root}/manual/Manual Quest.exe", "exe")?
+        dct_write("${root}/manual/Saves/slot.sav", "save")?
+        let manual = onboard_candidate(cfg, "Manual Quest", "~/manual/Manual Quest.exe")
+        match manual {
+            .Some(m) => {
+                assert m.slug == "manual-quest"
+                assert m.executable == "${root}/manual/Manual Quest.exe"
+                assert m.detected_paths.len() == 1
+                assert m.detected_paths[0].path == "${root}/manual/Saves"
+                assert m.notes == "manual"
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "CLI arg helpers parse flags values positions and enums" {
+    let args: Vec<str> = ["sync", "--all", "--direction", "push", "--json", "--dry-run", "--label=hello world", "my-game"]
+    assert has_flag(args, "--json")
+    assert has_flag(args, "--all")
+    assert !has_flag(args, "--missing")
+    assert parse_flag_value(args, "--direction") == .Some("push")
+    assert parse_flag_value(args, "--label") == .Some("hello world")
+    assert parse_flag_value(args, "--missing").is_none()
+    let lone: Vec<str> = ["cmd", "--direction"]
+    assert parse_flag_value(lone, "--direction").is_none()
+
+    let vals_args: Vec<str> = ["add", "--live-path", "/a", "--live-path=/b", "--live-path", "/c"]
+    let vals = parse_flag_values(vals_args, "--live-path")
+    assert vals.len() == 3
+    assert vals[0] == "/a"
+    assert vals[1] == "/b"
+    assert vals[2] == "/c"
+    assert parse_flag_values(vals_args, "--tag").len() == 0
+
+    let after = parse_after_separator(["wrap", "--game", "x", "--", "/bin/sh", "-c", "echo -- hi"])
+    assert after.len() == 3
+    assert after[0] == "/bin/sh"
+    assert after[2] == "echo -- hi"
+    assert parse_after_separator(["wrap", "--game", "x"]).len() == 0
+
+    let value_flags: Vec<str> = ["--direction"]
+    let empty_flags: Vec<str> = []
+    assert first_positional(["sync", "--direction", "pull", "--dry-run", "my-game"], 1, value_flags) == .Some("my-game")
+    assert first_positional(["status", "--json", "game"], 1, empty_flags) == .Some("game")
+    assert first_positional(["list", "--json"], 1, empty_flags).is_none()
+
+    assert parse_platform("Heroic") == .Some(.Heroic)
+    assert parse_platform("steam") == .Some(.Steam)
+    assert parse_platform("linux") == .Some(.LinuxNative)
+    assert parse_platform("native") == .Some(.LinuxNative)
+    assert parse_platform("emulated") == .Some(.Emulated)
+    assert parse_platform("archive") == .Some(.Archive)
+    assert parse_platform("bogus").is_none()
+    assert parse_mode("copy") == .Some(.CopySync)
+    assert parse_mode("symlink") == .Some(.SymlinkStorage)
+    assert parse_mode("archive") == .Some(.ArchiveOnly)
+    assert parse_mode("bogus").is_none()
+    assert parse_direction("auto") == .Some(.Auto)
+    assert parse_direction("PUSH") == .Some(.Push)
+    assert parse_direction("pull") == .Some(.Pull)
+    assert parse_direction("sideways").is_none()
+}
+
+
+test "run_cli handles add list status sync snapshot restore registry config migrate remove" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Tty.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let td = std.r#test.TempDir.with_prefix("svc-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path()
+        std.sys.Env.Test.set("HOME", home)
+        let cfg = dct_cfg(home)
+        save_config(home, cfg)?
+        dct_write("${home}/live/slot1.sav", "save-data")?
+        dct_write("${home}/live/Demo.exe", "exe")?
+
+        assert run_cli(["add", "--slug", "demo", "--title", "Demo Game", "--live-path", "${home}/live", "--platform", "linux"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Added demo")
+
+        assert run_cli(["status", "demo", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"slug\":\"demo\"")
+        assert run_cli(["status"]) == 0
+        assert run_cli(["list", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Demo Game")
+        assert run_cli(["discover", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("[]\n")
+
+        assert run_cli(["sync", "demo", "--direction", "push"]) == 0
+        assert run_cli(["sync", "--all", "--direction", "auto", "--dry-run", "--json"]) == 0
+        assert run_cli(["snapshot", "demo", "--label", "before"]) == 0
+        assert run_cli(["restore", "demo", "--dry-run"]) == 0
+        assert run_cli(["migrate", "--from", "${home}/incoming"]) == 0
+        assert run_cli(["registry", "rebuild", "--json"]) == 0
+        assert run_cli(["config", "show", "--json"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("cloud_root")
+        assert run_cli(["wrap", "--game", "demo", "--", "/bin/true"]) == 0
+        dct_write("${home}/manual/Manual.exe", "exe")?
+        dct_write("${home}/manual/Saves/slot.sav", "save")?
+        assert run_cli(["onboard", "--name", "Manual Quest", "--exe", "${home}/manual/Manual.exe"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Onboarded manual-quest")
+        assert run_cli(["remove", "manual-quest"]) == 0
+        assert run_cli(["nope"]) == 2
+        assert run_cli(["help"]) == 0
+        assert run_cli([]) == 2
+        assert run_cli(["remove", "demo"]) == 0
+        assert run_cli(["status", "demo"]) == 1
+    }
+}

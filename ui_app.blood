@@ -1,0 +1,2190 @@
+// Bonfire desktop UI: Heroic-inspired dark window over `pkg/ui` + `pkg/ui/app`.
+// State changes are pure in `navigate`; `perform_effect` owns all disk, clock and process work.
+namespace bonfire
+
+/// Tone for the dismissible status/toast banner at the top of the content pane.
+@derive(Copy, Eq, Show)
+pub enum ToastTone {
+    Info
+    Ok
+    Warn
+    Error
+}
+
+/// A single dismissible status message.
+pub struct UiToast {
+    pub tone: ToastTone
+    pub message: str
+}
+
+/// Mutable app state owned by `ui.app.run`.
+pub struct UiState {
+    pub cfg: Config
+    pub drive_mounted: bool = false
+    pub games: Vec<Game> = []
+    pub statuses: Vec<GameStatus> = []
+    pub candidates: Vec<DiscoveryCandidate> = []
+    pub activity: Vec<ActivityEvent> = []
+    pub snapshots: Vec<SnapshotInfo> = []
+    pub tab: UiTab = .Library
+    pub filter: LibraryFilter = .All
+    pub search: str = ""
+    pub selected: Option<u64> = .None
+    pub toast: Option<UiToast> = .None
+    pub manual_title: str = ""
+    pub manual_slug: str = ""
+    pub manual_path: str = ""
+}
+
+/// Messages raised by the views.
+pub enum UiMsg {
+    Noop
+    Tab(UiTab)
+    Filter(LibraryFilter)
+    SearchChanged(str)
+    OpenGame(u64)
+    CloseDetail
+    DismissToast
+    Refresh
+    SyncAll
+    Scan
+    SyncGame(u64, SyncDirection)
+    SnapshotGame(u64)
+    RestoreSnapshot(u64, u64)
+    OpenLive(u64)
+    OpenDrive(u64)
+    OpenFolder(str)
+    OpenDriveRoot
+    Onboard(u64)
+    ManualTitle(str)
+    ManualSlug(str)
+    ManualPath(str)
+    AddManual
+    RebuildRegistry
+    CopySnippet
+}
+
+/// Side effect requested by `navigate`; performed inside `run_ui`'s provided host.
+pub enum UiEffect {
+    None
+    Refresh
+    Scan
+    LoadSnapshots(u64)
+    Sync(u64, SyncDirection)
+    SyncAll
+    Snapshot(u64)
+    Restore(u64, u64)
+    Onboard(u64)
+    AddManual(Game)
+    OpenPath(str)
+    RebuildRegistry
+    CopySnippet
+}
+
+/// Pure state constructor before the first disk scan.
+pub fn ui_new_state(cfg: Config) -> UiState {
+    UiState { cfg: cfg.clone() }
+}
+
+/// Re-reads the vault, statuses, Drive mount, activity and Discover candidates.
+pub fn refresh_all(mut s: UiState) needs { std.sys.Fs } {
+    let games = list_games(s.cfg)
+    let statuses: Vec<GameStatus> = Vec.with_capacity(games.len())
+    for i in 0..games.len() {
+        statuses.push(inspect_game_status(s.cfg, games[i]))
+    }
+    s.games = move games
+    s.statuses = move statuses
+    s.drive_mounted = is_drive_mounted(s.cfg)
+    s.activity = load_activity(s.cfg)
+    s.candidates = discover_games(s.cfg, s.games.view_of())
+    if s.selected is .Some(ix) {
+        if ix < s.games.len() {
+            s.snapshots = list_snapshots(s.cfg, s.games[ix].slug)
+        } else {
+            s.selected = .None
+            s.snapshots.clear()
+        }
+    }
+}
+
+pub fn game_status_kind(s: UiState, ix: u64) -> GameStatusKind {
+    if ix < s.statuses.len() {
+        s.statuses[ix].kind
+    } else {
+        .NotConfigured
+    }
+}
+
+/// Indices of games passing the current search text and Library filter chip.
+pub fn visible_game_indices(s: UiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = s.search.trim()
+    let has_q = q.len() > 0u64
+    for i in 0..s.games.len() {
+        let kind = game_status_kind(s, i)
+        if !game_in_filter(kind, s.filter) {
+            continue
+        }
+        if has_q {
+            let g = s.games[i]
+            if !(contains_ci(g.title, q) || contains_ci(g.slug, q)) {
+                continue
+            }
+        }
+        out.push(i)
+    }
+    out
+}
+
+pub fn attention_game_indices(s: UiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.games.len() {
+        if is_attention_kind(game_status_kind(s, i)) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn unmanaged_candidate_indices(s: UiState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.candidates.len() {
+        if !s.candidates[i].already_managed {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn attention_count(s: UiState) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.games.len() {
+        if is_attention_kind(game_status_kind(s, i)) {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn unmanaged_candidate_count(s: UiState) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.candidates.len() {
+        if !s.candidates[i].already_managed {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn synced_count(s: UiState) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.games.len() {
+        if game_status_kind(s, i) is .Synced {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn archive_count(s: UiState) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.games.len() {
+        n += s.games[i].archives.len()
+    }
+    n
+}
+
+pub fn archive_bytes(s: UiState) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.games.len() {
+        for j in 0..s.games[i].archives.len() {
+            n += s.games[i].archives[j].size_bytes
+        }
+    }
+    n
+}
+
+pub fn ui_tab_label(tab: UiTab) -> str {
+    match tab {
+        .Library => "Library"
+        .Attention => "Attention"
+        .Discover => "Discover"
+        .Archives => "Archives"
+        .Activity => "Activity"
+        .Settings => "Settings"
+    }
+}
+
+fn ui_tab_at(ix: u64) -> UiTab {
+    match ix {
+        0u64 => .Library
+        1u64 => .Attention
+        2u64 => .Discover
+        3u64 => .Archives
+        4u64 => .Activity
+        _ => .Settings
+    }
+}
+
+fn ui_tab_count(s: UiState, tab: UiTab) -> u64 {
+    match tab {
+        .Library => s.games.len()
+        .Attention => attention_count(s)
+        .Discover => unmanaged_candidate_count(s)
+        .Archives => archive_count(s)
+        .Activity => s.activity.len()
+        .Settings => 0u64
+    }
+}
+
+pub fn ui_set_toast(mut s: UiState, tone: ToastTone, message: str) {
+    s.toast = .Some(UiToast { tone, message: message.clone() })
+}
+
+/// Pure navigation: updates local state and returns the one side effect the handler should run.
+pub fn navigate(mut s: UiState, move msg: UiMsg) -> UiEffect {
+    match move msg {
+        .Noop => UiEffect.None
+        .Tab(tab) => {
+            s.tab = tab
+            s.selected = .None
+            s.snapshots.clear()
+            UiEffect.None
+        }
+        .Filter(filter) => {
+            s.filter = filter
+            UiEffect.None
+        }
+        .SearchChanged(text) => {
+            s.search = move text
+            UiEffect.None
+        }
+        .OpenGame(ix) => {
+            if ix < s.games.len() {
+                s.selected = .Some(ix)
+                s.snapshots.clear()
+                UiEffect.LoadSnapshots(ix)
+            } else {
+                UiEffect.None
+            }
+        }
+        .CloseDetail => {
+            s.selected = .None
+            s.snapshots.clear()
+            UiEffect.None
+        }
+        .DismissToast => {
+            s.toast = .None
+            UiEffect.None
+        }
+        .Refresh => UiEffect.Refresh
+        .Scan => UiEffect.Scan
+        .SyncAll => UiEffect.SyncAll
+        .SyncGame(ix, dir) => {
+            if ix < s.games.len() { UiEffect.Sync(ix, dir) } else { UiEffect.None }
+        }
+        .SnapshotGame(ix) => {
+            if ix < s.games.len() { UiEffect.Snapshot(ix) } else { UiEffect.None }
+        }
+        .RestoreSnapshot(ix, six) => {
+            if ix < s.games.len() && six < s.snapshots.len() {
+                UiEffect.Restore(ix, six)
+            } else {
+                UiEffect.None
+            }
+        }
+        .OpenLive(ix) => {
+            if ix >= s.games.len() {
+                return UiEffect.None
+            }
+            if s.games[ix].live_paths.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "No live save path is configured for ${s.games[ix].title}.")
+                return UiEffect.None
+            }
+            UiEffect.OpenPath(s.games[ix].live_paths[0u64].path.clone())
+        }
+        .OpenDrive(ix) => {
+            if ix < s.games.len() {
+                UiEffect.OpenPath(game_dir(s.cfg, s.games[ix].slug))
+            } else {
+                UiEffect.None
+            }
+        }
+        .OpenFolder(path) => UiEffect.OpenPath(move path)
+        .OpenDriveRoot => UiEffect.OpenPath(s.cfg.cloud_root.clone())
+        .Onboard(cix) => {
+            if cix < s.candidates.len() && !s.candidates[cix].already_managed {
+                UiEffect.Onboard(cix)
+            } else {
+                UiEffect.None
+            }
+        }
+        .ManualTitle(text) => {
+            s.manual_title = move text
+            UiEffect.None
+        }
+        .ManualSlug(text) => {
+            s.manual_slug = move text
+            UiEffect.None
+        }
+        .ManualPath(text) => {
+            s.manual_path = move text
+            UiEffect.None
+        }
+        .AddManual => {
+            let title = s.manual_title.trim()
+            let live_path = s.manual_path.trim()
+            if title.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "Enter a game title before adding.")
+                return UiEffect.None
+            }
+            if live_path.len() == 0u64 {
+                ui_set_toast(mut s, .Warn, "Enter a live save path before adding.")
+                return UiEffect.None
+            }
+            let raw_slug = s.manual_slug.trim()
+            let slug = if raw_slug.len() == 0u64 { slugify(title) } else { slugify(raw_slug) }
+            let exists = false
+            for i in 0..s.games.len() {
+                if s.games[i].slug == slug {
+                    exists = true
+                }
+            }
+            if exists {
+                ui_set_toast(mut s, .Error, "A game with slug ${slug} already exists.")
+                return UiEffect.None
+            }
+            let game = Game {
+                slug: slug
+                title: title
+                platform: .LinuxNative
+                mode: .CopySync
+                live_paths: [LivePathSpec { path: live_path, label: "saves", subpath: "" }]
+                prefix: ""
+                executable: ""
+                cover_path: ""
+                engine: ""
+                steam_appid: ""
+                notes: ""
+                tags: []
+                archives: []
+                onboarded_at: ""
+                last_synced_at: ""
+                last_sync_note: ""
+            }
+            UiEffect.AddManual(game)
+        }
+        .RebuildRegistry => UiEffect.RebuildRegistry
+        .CopySnippet => {
+            if s.selected is .Some(_) {
+                UiEffect.CopySnippet
+            } else {
+                UiEffect.None
+            }
+        }
+    }
+}
+
+/// Applies a side effect (disk, clock, process) and folds the result back into state.
+fn perform_effect(mut s: UiState, move effect: UiEffect) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move effect {
+        .None => {}
+        .Refresh => {
+            refresh_all(mut s)
+            ui_set_toast(mut s, .Ok, "Vault refreshed from disk.")
+        }
+        .Scan => {
+            refresh_all(mut s)
+            let cand = unmanaged_candidate_count(s)
+            ui_set_toast(mut s, .Ok, "Scan complete: ${s.games.len()} games, ${cand} new candidates.")
+        }
+        .LoadSnapshots(ix) => {
+            if ix < s.games.len() {
+                s.snapshots = list_snapshots(s.cfg, s.games[ix].slug)
+            }
+        }
+        .Sync(ix, dir) => {
+            if ix < s.games.len() {
+                let res = execute_sync(s.cfg, s.games[ix], dir, false)
+                let tone: ToastTone = if res.ok {
+                    if res.conflicts > 0u64 { .Warn } else { .Ok }
+                } else {
+                    .Error
+                }
+                let message = if res.message.len() > 0u64 {
+                    res.message.clone()
+                } else if res.ok {
+                    "${s.games[ix].title} synced."
+                } else {
+                    "Sync failed for ${s.games[ix].title}."
+                }
+                refresh_all(mut s)
+                ui_set_toast(mut s, tone, message)
+            }
+        }
+        .SyncAll => {
+            let updated: u64 = 0
+            let conflicts: u64 = 0
+            let failed: u64 = 0
+            for i in 0..s.games.len() {
+                let kind = game_status_kind(s, i)
+                if kind is .Synced || kind is .Archived {
+                    continue
+                }
+                let res = execute_sync(s.cfg, s.games[i], .Auto, false)
+                if res.ok {
+                    if res.conflicts > 0u64 { conflicts += 1 } else { updated += 1 }
+                } else {
+                    failed += 1
+                    if res.conflicts > 0u64 { conflicts += 1 }
+                }
+            }
+            refresh_all(mut s)
+            if failed == 0u64 && conflicts == 0u64 {
+                ui_set_toast(mut s, .Ok, "Sync complete: ${updated} games updated.")
+            } else if conflicts > 0u64 {
+                ui_set_toast(mut s, .Warn, "Sync finished with ${conflicts} conflicts. Open Attention to resolve.")
+            } else {
+                ui_set_toast(mut s, .Error, "Sync finished: ${updated} ok, ${failed} failed.")
+            }
+        }
+        .Snapshot(ix) => {
+            if ix < s.games.len() {
+                let now = utc_timestamp_now()
+                let label = "manual ${now}"
+                let made = try { Option.Some(create_snapshot(s.cfg, s.games[ix], label, false)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match made {
+                    .Some(snap) => {
+                        let sid = snap.id.clone()
+                        let files = snap.file_count
+                        append_activity(s.cfg, ActivityEvent {
+                            timestamp: utc_timestamp_now()
+                            action: "snapshot"
+                            slug: s.games[ix].slug.clone()
+                            status: "ok"
+                            detail: "created ${sid} (${files} files)"
+                        })
+                        refresh_all(mut s)
+                        ui_set_toast(mut s, .Ok, "Snapshot ${sid} created.")
+                    }
+                    .None => ui_set_toast(mut s, .Error, "Could not create a snapshot.")
+                }
+            }
+        }
+        .Restore(ix, six) => {
+            if ix < s.games.len() && six < s.snapshots.len() {
+                let sid = s.snapshots[six].id.clone()
+                let res = restore_snapshot(s.cfg, s.games[ix], sid, false)
+                let tone: ToastTone = if res.ok { .Ok } else { .Error }
+                let message = if res.message.len() > 0u64 {
+                    res.message.clone()
+                } else if res.ok {
+                    "Snapshot restored."
+                } else {
+                    "Could not restore snapshot."
+                }
+                refresh_all(mut s)
+                ui_set_toast(mut s, tone, message)
+            }
+        }
+        .Onboard(cix) => {
+            if cix < s.candidates.len() {
+                let c = s.candidates[cix]
+                let mode: SyncMode = if c.platform is .Archive { .ArchiveOnly } else { .CopySync }
+                let game = Game {
+                    slug: c.slug.clone()
+                    title: c.title.clone()
+                    platform: c.platform
+                    mode: mode
+                    live_paths: c.detected_paths.clone()
+                    prefix: c.prefix.clone()
+                    executable: c.executable.clone()
+                    cover_path: c.cover_path.clone()
+                    engine: c.engine.clone()
+                    steam_appid: c.steam_appid.clone()
+                    notes: c.notes.clone()
+                    tags: []
+                    archives: []
+                    onboarded_at: ""
+                    last_synced_at: ""
+                    last_sync_note: ""
+                }
+                let title = game.title.clone()
+                let slug = game.slug.clone()
+                let ok = try { save_game(s.cfg, game)?; true } catch { std.sys.IoError { .. } => false }
+                if ok {
+                    append_activity(s.cfg, ActivityEvent {
+                        timestamp: utc_timestamp_now()
+                        action: "onboard"
+                        slug: slug
+                        status: "ok"
+                        detail: "onboarded ${title}"
+                    })
+                    refresh_all(mut s)
+                    ui_set_toast(mut s, .Ok, "Onboarded ${title}.")
+                } else {
+                    ui_set_toast(mut s, .Error, "Could not save ${title}.")
+                }
+            }
+        }
+        .AddManual(game) => {
+            let title = game.title.clone()
+            let slug = game.slug.clone()
+            let ready = move game
+            ready.onboarded_at = utc_timestamp_now()
+            let ok = try { save_game(s.cfg, ready)?; true } catch { std.sys.IoError { .. } => false }
+            if ok {
+                append_activity(s.cfg, ActivityEvent {
+                    timestamp: utc_timestamp_now()
+                    action: "onboard"
+                    slug: slug
+                    status: "ok"
+                    detail: "added manually ${title}"
+                })
+                s.manual_title = ""
+                s.manual_slug = ""
+                s.manual_path = ""
+                refresh_all(mut s)
+                ui_set_toast(mut s, .Ok, "Added ${title} to the vault.")
+            } else {
+                ui_set_toast(mut s, .Error, "Could not add ${title} to the vault.")
+            }
+        }
+        .OpenPath(path) => {
+            if !ui_open_external(path) {
+                ui_set_toast(mut s, .Warn, "Could not open ${path}. Install xdg-open or open it manually.")
+            }
+        }
+        .RebuildRegistry => {
+            let rebuilt = try { Option.Some(rebuild_registry(s.cfg)?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match rebuilt {
+                .Some(reg) => {
+                    let n = reg.games.len()
+                    refresh_all(mut s)
+                    ui_set_toast(mut s, .Ok, "Registry rebuilt for ${n} games.")
+                }
+                .None => ui_set_toast(mut s, .Error, "Could not rebuild the registry.")
+            }
+        }
+        .CopySnippet => {
+            if s.selected is .Some(ix) && ix < s.games.len() {
+                let live_path = if s.games[ix].live_paths.len() > 0u64 {
+                    s.games[ix].live_paths[0u64].path
+                } else {
+                    ""
+                }
+                let snippet = onboarding_snippet(s.games[ix], live_path)
+                if ui_copy_to_clipboard(snippet) {
+                    ui_set_toast(mut s, .Ok, "Agent onboarding snippet copied to clipboard.")
+                } else {
+                    ui_set_toast(mut s, .Warn, "No clipboard tool found (tried wl-copy, xclip, xsel).")
+                }
+            }
+        }
+    }
+}
+
+/// Opens a path or folder with the desktop's `xdg-open`.
+fn ui_open_external(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, path)
+    let ok = try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    ok
+}
+
+fn ui_clip_send(cmd: std.sys.Command, text: str) -> bool needs { std.sys.Process } {
+    let ok = try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let wrote = try {
+            child.write_all(std.bytes.of_str(text).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        child.close_stdin()
+        let finished = try { Option.Some(child.close()?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let exited_ok = match finished {
+            .Some(out) => match out.status {
+                .Code { code } => code == 0u8
+                _ => false
+            }
+            .None => false
+        }
+        wrote && exited_ok
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn ui_copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let c1 = std.sys.command("wl-copy")
+    if ui_clip_send(c1, text) {
+        return true
+    }
+    let c2 = std.sys.command("xclip")
+    std.sys.arg(mut c2, "-selection")
+    std.sys.arg(mut c2, "clipboard")
+    if ui_clip_send(c2, text) {
+        return true
+    }
+    let c3 = std.sys.command("xsel")
+    std.sys.arg(mut c3, "--clipboard")
+    std.sys.arg(mut c3, "--input")
+    ui_clip_send(c3, text)
+}
+
+// ---------------------------------------------------------------------------
+// Style helpers (per-frame StyleIds, Heroic palette)
+// ---------------------------------------------------------------------------
+
+fn ui_tstyle<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+fn ui_tstyle_align<Msg>(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color, align: ui.TextAlign) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(color) })
+}
+
+fn ui_mono_style<Msg>(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MONO), color: .Some(color) })
+}
+
+fn ui_white() -> ui.Color {
+    ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+}
+
+fn ui_btn_primary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_pressed)
+        color: .Some(ui_white())
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        pad: ui.Insets.xy(14.0, 8.0)
+        radius: 8.0
+    })
+}
+
+fn ui_btn_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.surface)
+        hover_bg: .Some(p.card_hover)
+        pressed_bg: .Some(p.border)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(p.accent)
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 8.0
+    })
+}
+
+fn ui_btn_ghost<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.over_srgb(p.canvas, p.text, 0.07))
+        pressed_bg: .Some(ui.Color.over_srgb(p.canvas, p.text, 0.13))
+        color: .Some(p.text_secondary)
+        hover_color: .Some(p.text)
+        pressed_color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        pad: ui.Insets.xy(10.0, 7.0)
+        radius: 8.0
+    })
+}
+
+fn ui_btn_sm_primary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_pressed)
+        color: .Some(ui_white())
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        pad: ui.Insets.xy(11.0, 5.0)
+        radius: 7.0
+    })
+}
+
+fn ui_btn_sm_secondary<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.surface)
+        hover_bg: .Some(p.card_hover)
+        pressed_bg: .Some(p.border)
+        color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(p.accent)
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 7.0
+    })
+}
+
+fn ui_chip_active_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_hover)
+        pressed_bg: .Some(p.accent_pressed)
+        color: .Some(ui_white())
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        pad: ui.Insets.xy(12.0, 6.0)
+        radius: 15.0
+        corners: .Capsule
+    })
+}
+
+fn ui_chip_idle_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(p.card_hover)
+        pressed_bg: .Some(p.border)
+        color: .Some(p.text_secondary)
+        hover_color: .Some(p.text)
+        pressed_color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(p.accent)
+        pad: ui.Insets.xy(12.0, 6.0)
+        radius: 15.0
+        corners: .Capsule
+    })
+}
+
+fn ui_field_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    let p = palette()
+    v.style(ui.Style {
+        bg: .Some(p.surface)
+        color: .Some(p.text)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+}
+
+fn ui_field_spec_fill<Msg>(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    let st = ui_field_style(mut v)
+    ui.FieldSpec {
+        w: .Fill
+        h: .Fixed { pt: 36.0 }
+        style: st
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+    }
+}
+
+fn ui_field_spec_fixed<Msg>(mut v: ui.View<Msg>, width: f32) -> ui.FieldSpec {
+    let st = ui_field_style(mut v)
+    ui.FieldSpec {
+        w: .Fixed { pt: width }
+        h: .Fixed { pt: 36.0 }
+        style: st
+        font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR))
+    }
+}
+
+fn ui_card_style<Msg>(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.card)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(16.0)
+    })
+}
+
+fn ui_pill<Msg>(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: 9.0
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }, |mut v| {
+        let ts = ui_tstyle(mut v, 10.5, ui.FACE_SEMIBOLD, fg)
+        v.text("t", label, ts)
+    })
+}
+
+fn ui_status_pill<Msg>(mut v: ui.View<Msg>, key: str, kind: GameStatusKind) {
+    let p = palette()
+    let col = status_color(kind)
+    let bg = ui.Color.over_srgb(p.card, col, 0.22)
+    let fg = ui.Color.mix_srgb(col, p.text, 0.16)
+    ui_pill(mut v, key, status_label(kind), bg, fg)
+}
+
+fn ui_platform_pill<Msg>(mut v: ui.View<Msg>, key: str, platform: GamePlatform) {
+    let p = palette()
+    let bg = ui.Color.over_srgb(p.card, p.accent, 0.20)
+    ui_pill(mut v, key, platform_label(platform), bg, p.accent_hover)
+}
+
+fn ui_platform_pill_glass<Msg>(mut v: ui.View<Msg>, key: str, platform: GamePlatform) {
+    let p = palette()
+    ui_pill(mut v, key, platform_label(platform), p.canvas.with_alpha(0.72), p.text)
+}
+
+fn ui_heading<Msg>(mut v: ui.View<Msg>, title: str, subtitle: str) {
+    let p = palette()
+    v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+        let ts = ui_tstyle(mut v, 24.0, ui.FACE_BOLD, p.text)
+        v.text("title", title, ts)
+        if subtitle.len() > 0u64 {
+            let ss = ui_tstyle(mut v, 12.5, ui.FACE_REGULAR, p.text_secondary)
+            v.text("subtitle", subtitle, ss)
+        }
+    })
+}
+
+fn ui_section_title<Msg>(mut v: ui.View<Msg>, title: str, p: Palette) {
+    let st = ui_tstyle(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+    v.text("section_title", title, st)
+}
+
+fn ui_mini_label<Msg>(mut v: ui.View<Msg>, label: str, p: Palette) {
+    let st = ui_tstyle(mut v, 10.5, ui.FACE_SEMIBOLD, p.muted)
+    v.text("mini_label", label, st)
+}
+
+fn ui_field_label<Msg>(mut v: ui.View<Msg>, label: str, p: Palette) {
+    let st = ui_tstyle(mut v, 11.0, ui.FACE_SEMIBOLD, p.text_secondary)
+    v.text("field_label", label, st)
+}
+
+fn ui_toast_color(p: Palette, tone: ToastTone) -> ui.Color {
+    match tone {
+        .Info => p.accent
+        .Ok => p.synced
+        .Warn => p.modified
+        .Error => p.conflict
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar, toast banner, and window frame
+// ---------------------------------------------------------------------------
+
+fn ui_draw_sidebar(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let side_st = v.style(ui.Style { bg: .Some(p.sidebar) })
+    v.row("sidebar", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 0.0, style: side_st }, |mut v| {
+        v.col("side_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            // Brand mark + wordmark
+            let brand_pad = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 20.0, right: 12.0, bottom: 16.0 } })
+            v.row("brand", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: brand_pad }, |mut v| {
+                v.canvas_static("mark", ui.Size { w: 36.0, h: 36.0 }, |mut c| { brand_paint(36.0, mut c) })
+                v.col("brand_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                    let name_st = ui_tstyle(mut v, 17.0, ui.FACE_BOLD, p.text)
+                    v.text("name", "Bonfire", name_st)
+                    let tag_st = ui_tstyle(mut v, 9.5, ui.FACE_SEMIBOLD, p.muted)
+                    v.text("tag", "GAME SAVE SYNC", tag_st)
+                })
+            })
+            let rule_pad = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 12.0 } })
+            v.col("side_rule_wrap", ui.Box { w: .Fill, h: .Hug, style: rule_pad }, |mut v| {
+                let rule_st = v.style(ui.Style { bg: .Some(p.border) })
+                v.rect("side_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+            })
+            // Nav tabs
+            let nav_pad = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 8.0 } })
+            v.col("nav", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: nav_pad }, |mut v| {
+                for i in 0..6u64 {
+                    let tab = ui_tab_at(i)
+                    let label = ui_tab_label(tab)
+                    let count = ui_tab_count(s, tab)
+                    let selected = s.tab == tab
+                    let row_bg = if selected { ui.Color.over_srgb(p.sidebar, p.accent, 0.17) } else { ui.Color.clear() }
+                    let row_hover = if selected {
+                        ui.Color.over_srgb(p.sidebar, p.accent, 0.24)
+                    } else {
+                        ui.Color.over_srgb(p.sidebar, p.text, 0.06)
+                    }
+                    let row_press = if selected {
+                        ui.Color.over_srgb(p.sidebar, p.accent, 0.30)
+                    } else {
+                        ui.Color.over_srgb(p.sidebar, p.text, 0.11)
+                    }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(row_bg)
+                        hover_bg: .Some(row_hover)
+                        pressed_bg: .Some(row_press)
+                        radius: 8.0
+                        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                    })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+                        v.on_click(UiMsg.Tab(tab))
+                        v.describe_click_label("Show ${label}")
+                        let bar_st = v.style(ui.Style {
+                            bg: .Some(if selected { p.accent } else { ui.Color.clear() })
+                            radius: 2.0
+                            corners: .Capsule
+                        })
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                        let lbl_st = ui_tstyle(mut v, 13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if selected { p.text } else { p.text_secondary })
+                        v.text("label", label, lbl_st)
+                        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                        if count > 0u64 {
+                            let badge_bg = if selected {
+                                ui.Color.over_srgb(p.sidebar, p.accent, 0.38)
+                            } else if tab is .Attention {
+                                ui.Color.over_srgb(p.sidebar, p.modified, 0.20)
+                            } else {
+                                ui.Color.over_srgb(p.sidebar, p.text, 0.09)
+                            }
+                            let badge_fg = if selected {
+                                p.text
+                            } else if tab is .Attention {
+                                p.modified
+                            } else {
+                                p.text_secondary
+                            }
+                            let badge_st = v.style(ui.Style {
+                                bg: .Some(badge_bg)
+                                radius: 8.0
+                                corners: .Capsule
+                                pad: ui.Insets.xy(6.0, 2.0)
+                            })
+                            v.row("badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_st }, |mut v| {
+                                let bs = ui_tstyle(mut v, 10.5, ui.FACE_SEMIBOLD, badge_fg)
+                                v.text("n", "${count}", bs)
+                            })
+                        }
+                    })
+                }
+            })
+            v.spacer("nav_push", .Fill, .Fill)
+            // Drive footer
+            let foot_pad = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 14.0 } })
+            v.col("side_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: foot_pad }, |mut v| {
+                let rule_st = v.style(ui.Style { bg: .Some(p.border) })
+                v.rect("foot_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                v.row("drive_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let dot_col = if s.drive_mounted { p.synced } else { p.conflict }
+                    let dot_st = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle, radius: 5.0 })
+                    v.rect("drive_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                    v.col("drive_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                        let dn = ui_tstyle(mut v, 12.0, ui.FACE_SEMIBOLD, p.text)
+                        v.text("drive_name", "Google Drive", dn)
+                        let ds = ui_tstyle(mut v, 10.5, ui.FACE_MEDIUM, dot_col)
+                        v.text("drive_state", if s.drive_mounted { "Mounted" } else { "Not mounted" }, ds)
+                    })
+                    let refresh_st = ui_btn_sm_secondary(mut v)
+                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                })
+            })
+        })
+        let edge_st = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("side_edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge_st })
+    })
+}
+
+fn ui_draw_toast(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    if s.toast is .Some(t) {
+        let tone = t.tone
+        let message = t.message
+        let col = ui_toast_color(p, tone)
+        let bg = ui.Color.over_srgb(p.surface, col, 0.16)
+        let wrap_st = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 14.0, right: CONTENT_PAD, bottom: 0.0 } })
+        v.col("toast_wrap", ui.Box { w: .Fill, h: .Hug, style: wrap_st }, |mut v| {
+            let row_st = v.style(ui.Style {
+                bg: .Some(bg)
+                border_w: 1.0
+                border: .Some(ui.Color.over_srgb(p.surface, col, 0.55))
+                radius: 10.0
+                pad: ui.Insets { left: 12.0, top: 9.0, right: 10.0, bottom: 9.0 }
+            })
+            v.row("toast", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }, |mut v| {
+                let bar_st = v.style(ui.Style { bg: .Some(col), radius: 2.0, corners: .Capsule })
+                v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 18.0 }, style: bar_st })
+                let msg_st = ui_tstyle(mut v, 12.0, ui.FACE_MEDIUM, p.text)
+                v.text_box("msg", message, .Fill, .Hug, msg_st)
+                let dis_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.08))
+                    pressed_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.14))
+                    color: .Some(p.text_secondary)
+                    hover_color: .Some(p.text)
+                    pressed_color: .Some(p.text)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    pad: ui.Insets.xy(10.0, 5.0)
+                    radius: 6.0
+                })
+                v.button_styled("dismiss", "Dismiss", dis_st, UiMsg.DismissToast)
+            })
+        })
+    }
+}
+
+fn ui_empty_state<Msg>(mut v: ui.View<Msg>, title: str, detail: str, action_label: str, move action: Msg) {
+    let p = palette()
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.surface, p.card, 0.35))
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(26.0)
+    })
+    v.col("empty_state", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: box_st }, |mut v| {
+        v.canvas_static("empty_art", ui.Size { w: 96.0, h: 56.0 }, |mut c| { cover_paint(cover_hash(title), 96.0, 56.0, mut c) })
+        let t_st = ui_tstyle_align(mut v, 15.0, ui.FACE_SEMIBOLD, p.text, .Center)
+        v.text("title", title, t_st)
+        let d_st = ui_tstyle_align(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary, .Center)
+        v.text_box("detail", detail, .Fill, .Hug, d_st)
+        let b_st = ui_btn_primary(mut v)
+        v.button_styled("action", action_label, b_st, move action)
+    })
+}
+
+fn ui_filter_chip(mut v: ui.View<UiMsg>, key: str, label: str, filter: LibraryFilter, active: bool) {
+    let st = if active { ui_chip_active_style(mut v) } else { ui_chip_idle_style(mut v) }
+    v.button_styled(key, label, st, UiMsg.Filter(filter))
+    v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+// ---------------------------------------------------------------------------
+// Library view
+// ---------------------------------------------------------------------------
+
+fn ui_draw_library(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let shown = visible_game_indices(s)
+    let total = s.games.len()
+    let synced = synced_count(s)
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("library_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                ui_heading(mut v, "Library", "${total} games in vault · ${synced} synced")
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let scan_st = ui_btn_secondary(mut v)
+                    v.button_styled("scan", "Scan", scan_st, UiMsg.Scan)
+                    let sync_st = ui_btn_primary(mut v)
+                    v.button_styled("sync_all", "Sync All", sync_st, UiMsg.SyncAll)
+                })
+            })
+            let search_spec = ui_field_spec_fill(mut v)
+            v.field("search", "Search games...", s.search, search_spec) { move text => UiMsg.SearchChanged(move text) }
+            v.row("chips", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                ui_filter_chip(mut v, "chip_all", "All", .All, s.filter is .All)
+                ui_filter_chip(mut v, "chip_synced", "Synced", .Synced, s.filter is .Synced)
+                ui_filter_chip(mut v, "chip_modified", "Modified", .Modified, s.filter is .Modified)
+                ui_filter_chip(mut v, "chip_conflict", "Conflict", .Conflict, s.filter is .Conflict)
+                ui_filter_chip(mut v, "chip_archived", "Archived", .Archived, s.filter is .Archived)
+                v.spacer("chips_push", .Fill, .Fixed { pt: 1.0 })
+                let count_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.muted)
+                v.text("shown_count", "${shown.len()} shown", count_st)
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("library_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scroll_pad }, |mut v| {
+            if shown.len() == 0u64 {
+                ui_empty_state(mut v, "No games to show", "Scan for installed games or clear the search and filter.", "Scan", UiMsg.Scan)
+            } else {
+                let vw = v.width()
+                let content_w = if vw > SIDEBAR_W { vw - SIDEBAR_W } else { 1050.0 }
+                let inner_w = content_w - CONTENT_PAD * 2.0
+                let card_w = (inner_w - CARD_GAP * 2.0) / 3.0
+                let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                v.grid("games_grid", ui.Box { w: .Fill, h: .Hug, gap: CARD_GAP }, cols, |mut v| {
+                    for i in 0..shown.len() {
+                        ui_game_card(s, p, shown[i], card_w, i, mut v)
+                    }
+                })
+            }
+        })
+    })
+}
+
+fn ui_game_card(s: UiState, p: Palette, game_idx: u64, card_w: f32, slot_ix: u64, mut v: ui.View<UiMsg>) {
+    let game = s.games[game_idx]
+    let kind = game_status_kind(s, game_idx)
+    let common_st = v.style(ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(p.card_hover)
+        pressed_bg: .Some(ui.Color.over_srgb(p.card, p.accent, 0.12))
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(ui.Color.over_srgb(p.border, p.accent, 0.55))
+        radius: 12.0
+        clip_children: true
+    })
+    let local_files: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].local_files } else { 0u64 }
+    let local_bytes: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].local_bytes } else { 0u64 }
+    let remote_files: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].remote_files } else { 0u64 }
+    let remote_bytes: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].remote_bytes } else { 0u64 }
+    let arch_count: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].archive_count } else { game.archives.len() }
+    let arch_bytes: u64 = if game_idx < s.statuses.len() { s.statuses[game_idx].archive_bytes } else { 0u64 }
+    let meta_line = if local_files == 0u64 && remote_files == 0u64 && arch_count > 0u64 {
+        let noun = if arch_count == 1u64 { "archive" } else { "archives" }
+        "${arch_count} ${noun} · ${format_bytes(arch_bytes)}"
+    } else if local_files == 0u64 && remote_files > 0u64 {
+        let noun = if remote_files == 1u64 { "file" } else { "files" }
+        "${remote_files} cloud ${noun} · ${format_bytes(remote_bytes)}"
+    } else {
+        let noun = if local_files == 1u64 { "file" } else { "files" }
+        "${local_files} ${noun} · ${format_bytes(local_bytes)}"
+    }
+    let last_line = if game.last_synced_at.len() > 0u64 {
+        "Last sync ${game.last_synced_at}"
+    } else if game.mode is .ArchiveOnly || (arch_count > 0u64 && local_files == 0u64) {
+        "Archived in Google Drive"
+    } else {
+        "Never synced"
+    }
+    v.col_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: common_st }, |mut v| {
+        v.on_click(UiMsg.OpenGame(game_idx))
+        v.describe_click_label("Open details for ${game.title}")
+        let cov_w = if card_w > 40.0 { card_w } else { 320.0 }
+        v.stack("cover", ui.Box { w: .Fill, h: .Fixed { pt: 148.0 } }, |mut v| {
+            v.canvas_static("art", ui.Size { w: cov_w, h: 148.0 }, |mut c| {
+                cover_paint(cover_hash(game.slug), cov_w, 148.0, mut c)
+            })
+            let scrim_st = v.style(ui.Style {
+                gradient: .Some(ui.Gradient {
+                    from: ui.Color.srgb(18u8, 20u8, 26u8, 0.0)
+                    to: ui.Color.srgb(18u8, 20u8, 26u8, 0.88)
+                    vertical: true
+                })
+            })
+            v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+            v.row("cover_top", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Start, style: pad_st }, |mut v| {
+                ui_platform_pill_glass(mut v, "platform", game.platform)
+            })
+            v.row("cover_bottom", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .End, style: pad_st }, |mut v| {
+                let mono_st = v.style(ui.Style {
+                    font: ui.Font.sized(38.0, ui.FACE_BOLD)
+                    color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+                })
+                v.text("mono", monogram_for(game.title), mono_st)
+                ui_status_pill(mut v, "status", kind)
+            })
+        })
+        let body_pad = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 14.0 } })
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: body_pad }, |mut v| {
+            let title_st = ui_tstyle(mut v, 14.5, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("title", game.title, .Fill, .Hug, title_st)
+            let files_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.text_secondary)
+            v.text("files", meta_line, files_st)
+            let last_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+            v.text_box("last", last_line, .Fill, .Hug, last_st)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Attention view
+// ---------------------------------------------------------------------------
+
+fn ui_draw_attention(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let indices = attention_game_indices(s)
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("attention_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                let subtitle = if indices.len() == 0u64 {
+                    "Everything is in sync"
+                } else {
+                    "${indices.len()} games need review"
+                }
+                ui_heading(mut v, "Attention", subtitle)
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let sync_st = ui_btn_primary(mut v)
+                    v.button_styled("sync_all", "Sync All", sync_st, UiMsg.SyncAll)
+                })
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("attention_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: scroll_pad }, |mut v| {
+            if indices.len() == 0u64 {
+                ui_empty_state(mut v, "All caught up", "No games need sync or conflict resolution right now.", "Refresh", UiMsg.Refresh)
+            } else {
+                for i in 0..indices.len() {
+                    ui_attention_card(s, p, indices[i], i, mut v)
+                }
+            }
+        })
+    })
+}
+
+fn ui_attention_card(s: UiState, p: Palette, game_idx: u64, slot_ix: u64, mut v: ui.View<UiMsg>) {
+    let game = s.games[game_idx]
+    let kind = game_status_kind(s, game_idx)
+    let col = status_color(kind)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(p.card_hover)
+        pressed_bg: .Some(ui.Color.over_srgb(p.card, p.accent, 0.10))
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(ui.Color.over_srgb(p.border, col, 0.55))
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+    })
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, style: card_st }, |mut v| {
+        v.on_click(UiMsg.OpenGame(game_idx))
+        v.describe_click_label("Open details for ${game.title}")
+        let thumb_st = v.style(ui.Style { radius: 8.0, clip_children: true, border_w: 1.0, border: .Some(p.border) })
+        v.stack("thumb", ui.Box { w: .Fixed { pt: 104.0 }, h: .Fixed { pt: 70.0 }, style: thumb_st }, |mut v| {
+            v.canvas_static("art", ui.Size { w: 104.0, h: 70.0 }, |mut c| {
+                cover_paint(cover_hash(game.slug), 104.0, 70.0, mut c)
+            })
+            let tint_st = v.style(ui.Style { bg: .Some(p.canvas.with_alpha(0.22)) })
+            v.rect("tint", ui.Box { w: .Fill, h: .Fill, style: tint_st })
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+            v.row("mono_row", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: pad_st }, |mut v| {
+                let mono_st = ui_tstyle(mut v, 20.0, ui.FACE_BOLD, ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+                v.text("mono", monogram_for(game.title), mono_st)
+            })
+        })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            let title_st = ui_tstyle(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("title", game.title, .Fill, .Hug, title_st)
+            v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui_platform_pill(mut v, "platform", game.platform)
+                ui_status_pill(mut v, "status", kind)
+                if game.engine.len() > 0u64 {
+                    v.text_box("engine", "Engine: ${game.engine}", .Fill, .Hug, ui_tstyle(mut v, 11.0, ui.FACE_MEDIUM, p.muted))
+                }
+            })
+            let hint_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary)
+            v.text_box("hint", attention_hint(kind), .Fill, .Hug, hint_st)
+            let summary = if game_idx < s.statuses.len() { s.statuses[game_idx].summary } else { "" }
+            if summary.len() > 0u64 {
+                let sum_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+                v.text_box("summary", summary, .Fill, .Hug, sum_st)
+            }
+        })
+        v.row("quick", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            let sync_st = ui_btn_sm_primary(mut v)
+            v.button_styled("q_sync", "Sync", sync_st, UiMsg.SyncGame(game_idx, .Auto))
+            let push_st = ui_btn_sm_secondary(mut v)
+            v.button_styled("q_push", "Push", push_st, UiMsg.SyncGame(game_idx, .Push))
+            let pull_st = ui_btn_sm_secondary(mut v)
+            v.button_styled("q_pull", "Pull", pull_st, UiMsg.SyncGame(game_idx, .Pull))
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Game Detail view
+// ---------------------------------------------------------------------------
+
+fn ui_draw_detail(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let game = s.games[game_idx]
+    let kind = game_status_kind(s, game_idx)
+    let top_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 16.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("detail_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.row("detail_top", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: top_pad }, |mut v| {
+            let back_st = ui_btn_secondary(mut v)
+            v.button_styled("back", "← Back", back_st, UiMsg.CloseDetail)
+            v.spacer("top_push", .Fill, .Fixed { pt: 1.0 })
+            if s.drive_mounted {
+                ui_pill(mut v, "drive_ok", "Drive mounted", ui.Color.over_srgb(p.canvas, p.synced, 0.18), p.synced)
+            } else {
+                ui_pill(mut v, "drive_off", "Drive offline", ui.Color.over_srgb(p.canvas, p.conflict, 0.18), p.conflict)
+            }
+            ui_status_pill(mut v, "status", kind)
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 0.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("detail_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scroll_pad }, |mut v| {
+            let vw = v.width()
+            let content_w = if vw > SIDEBAR_W { vw - SIDEBAR_W } else { 1050.0 }
+            let hero_w = if content_w > CONTENT_PAD * 2.0 + 4.0 { content_w - CONTENT_PAD * 2.0 } else { 900.0 }
+            let hero_st = v.style(ui.Style {
+                radius: 14.0
+                clip_children: true
+                border_w: 1.0
+                border: .Some(p.border)
+            })
+            v.stack("hero", ui.Box { w: .Fill, h: .Fixed { pt: 190.0 }, style: hero_st }, |mut v| {
+                v.canvas_static("hero_art", ui.Size { w: hero_w, h: 190.0 }, |mut c| {
+                    cover_paint(cover_hash(game.slug) ^ 0x9e3779b9u64, hero_w, 190.0, mut c)
+                })
+                let scrim_st = v.style(ui.Style {
+                    gradient: .Some(ui.Gradient {
+                        from: ui.Color.srgb(18u8, 20u8, 26u8, 0.10)
+                        to: ui.Color.srgb(18u8, 20u8, 26u8, 0.92)
+                        vertical: true
+                    })
+                })
+                v.rect("hero_scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st })
+                let hero_pad = v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 16.0 } })
+                v.row("hero_top", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, style: hero_pad }, |mut v| {
+                    ui_status_pill(mut v, "status", kind)
+                })
+                v.row("hero_bottom", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .SpaceBetween, style: hero_pad }, |mut v| {
+                    v.col("hero_text", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.row("hero_pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            ui_platform_pill_glass(mut v, "platform", game.platform)
+                            ui_pill(mut v, "mode", mode_label(game.mode), p.canvas.with_alpha(0.72), p.text_secondary)
+                        })
+                        let title_st = ui_tstyle(mut v, 30.0, ui.FACE_BOLD, p.text)
+                        v.text_box("title", game.title, .Fill, .Hug, title_st)
+                        let meta_st = ui_mono_style(mut v, 11.5, p.text_secondary)
+                        v.text("slug", game.slug, meta_st)
+                    })
+                    let mono_st = v.style(ui.Style {
+                        font: ui.Font.sized(72.0, ui.FACE_BOLD)
+                        color: .Some(p.text.with_alpha(0.18))
+                    })
+                    v.text("mono", monogram_for(game.title), mono_st)
+                    v.decorative()
+                })
+            })
+            // Primary actions
+            v.row("detail_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let sync_st = ui_btn_primary(mut v)
+                v.button_styled("sync_now", "Sync Now", sync_st, UiMsg.SyncGame(game_idx, .Auto))
+                let push_st = ui_btn_secondary(mut v)
+                v.button_styled("push", "Push", push_st, UiMsg.SyncGame(game_idx, .Push))
+                let pull_st = ui_btn_secondary(mut v)
+                v.button_styled("pull", "Pull", pull_st, UiMsg.SyncGame(game_idx, .Pull))
+                let snap_st = ui_btn_secondary(mut v)
+                v.button_styled("snapshot", "Snapshot", snap_st, UiMsg.SnapshotGame(game_idx))
+                let live_st = ui_btn_ghost(mut v)
+                v.button_styled("open_live", "Open Live", live_st, UiMsg.OpenLive(game_idx))
+                let drive_st = ui_btn_ghost(mut v)
+                v.button_styled("open_drive", "Open Drive", drive_st, UiMsg.OpenDrive(game_idx))
+            })
+            if kind is .Conflict {
+                ui_conflict_callout(game_idx, p, mut v)
+            } else if kind is .Missing {
+                ui_warn_callout("Local saves are missing", "Pull the Drive saves or check the live paths below.", "Pull from Drive", UiMsg.SyncGame(game_idx, .Pull), p, mut v)
+            }
+            // Two columns: Locations | Snapshots + Archives
+            v.row("detail_cols", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }, |mut v| {
+                ui_locations_card(s, game, p, mut v)
+                v.col("saves_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
+                    ui_snapshots_card(s, game_idx, p, mut v)
+                    ui_detail_archives_card(s, game, p, mut v)
+                })
+            })
+            ui_onboarding_card(game, p, mut v)
+        })
+    })
+}
+
+fn ui_conflict_callout(game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let bg = ui.Color.over_srgb(p.surface, p.conflict, 0.16)
+    let border = ui.Color.over_srgb(p.surface, p.conflict, 0.52)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 10.0
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0 }
+    })
+    v.row("conflict_callout", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: st }, |mut v| {
+        let dot_st = v.style(ui.Style { bg: .Some(p.conflict), corners: .Circle })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            let t_st = ui_tstyle(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+            v.text("title", "Sync conflict detected", t_st)
+            let m_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary)
+            v.text_box("msg", "Both local saves and Drive changed since the last sync. Choose which copy wins.", .Fill, .Hug, m_st)
+        })
+        v.row("choices", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let cloud_st = ui_btn_secondary(mut v)
+            v.button_styled("use_cloud", "Use Cloud", cloud_st, UiMsg.SyncGame(game_idx, .Pull))
+            let local_st = ui_btn_primary(mut v)
+            v.button_styled("keep_local", "Keep Local", local_st, UiMsg.SyncGame(game_idx, .Push))
+        })
+    })
+}
+
+fn ui_warn_callout(title: str, message: str, action_label: str, move action: UiMsg, p: Palette, mut v: ui.View<UiMsg>) {
+    let bg = ui.Color.over_srgb(p.surface, p.conflict, 0.12)
+    let border = ui.Color.over_srgb(p.surface, p.conflict, 0.42)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 10.0
+        pad: ui.Insets { left: 14.0, top: 11.0, right: 12.0, bottom: 11.0 }
+    })
+    v.row("warn_callout", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: st }, |mut v| {
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            let t_st = ui_tstyle(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+            v.text("title", title, t_st)
+            let m_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary)
+            v.text_box("msg", message, .Fill, .Hug, m_st)
+        })
+        let a_st = ui_btn_secondary(mut v)
+        v.button_styled("warn_action", action_label, a_st, move action)
+    })
+}
+
+fn ui_locations_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) {
+    let card_st = ui_card_style(mut v, p)
+    v.col("locations_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
+        ui_section_title(mut v, "Locations", p)
+        ui_mini_label(mut v, "LIVE SAVE PATHS", p)
+        if game.live_paths.len() == 0u64 {
+            let none_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            v.text_box("no_live", "No live save paths configured.", .Fill, .Hug, none_st)
+        } else {
+            for i in 0..game.live_paths.len() {
+                let spec = game.live_paths[i]
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.row("live_top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        let lbl = if spec.label.len() > 0u64 { spec.label } else { "saves" }
+                        let lbl_st = ui_tstyle(mut v, 11.5, ui.FACE_SEMIBOLD, p.text)
+                        v.text("label", lbl, lbl_st)
+                        if spec.subpath.len() > 0u64 {
+                            ui_pill(mut v, "subpath", spec.subpath, ui.Color.over_srgb(p.card, p.accent, 0.16), p.accent_hover)
+                        }
+                    })
+                    let path_st = ui_mono_style(mut v, 11.0, p.text_secondary)
+                    v.text_box("path", spec.path, .Fill, .Hug, path_st)
+                })
+            }
+        }
+        let rule_st = v.style(ui.Style { bg: .Some(p.border) })
+        v.rect("loc_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        ui_mini_label(mut v, "DRIVE FOLDER", p)
+        let drive_st = ui_mono_style(mut v, 11.0, p.text_secondary)
+        v.text_box("drive_path", game_dir(s.cfg, game.slug), .Fill, .Hug, drive_st)
+        v.row("loc_buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if game.prefix.len() > 0u64 {
+                let pre_st = ui_tstyle(mut v, 11.5, ui.FACE_REGULAR, p.muted)
+                v.text_box("prefix", "Prefix: ${game.prefix}", .Fill, .Hug, pre_st)
+            } else {
+                v.spacer("lp", .Fill, .Fixed { pt: 1.0 })
+            }
+        })
+    })
+}
+
+fn ui_snapshots_card(s: UiState, game_idx: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let card_st = ui_card_style(mut v, p)
+    v.col("snapshots_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
+        v.row("snap_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui_section_title(mut v, "Snapshots", p)
+            v.spacer("snap_push", .Fill, .Fixed { pt: 1.0 })
+            let count_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.muted)
+            v.text("snap_count", "${s.snapshots.len()} saved", count_st)
+        })
+        if s.snapshots.len() == 0u64 {
+            let none_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            v.text_box("no_snaps", "No snapshots yet. Use Snapshot to capture the current saves.", .Fill, .Hug, none_st)
+        } else {
+            for i in 0..s.snapshots.len() {
+                let snap = s.snapshots[i]
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.col("snap_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        let lbl = if snap.label.len() > 0u64 { snap.label } else { snap.id }
+                        let lbl_st = ui_tstyle(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+                        v.text_box("label", lbl, .Fill, .Hug, lbl_st)
+                        let meta = "${snap.id} · ${snap.file_count} files · ${format_bytes(snap.total_bytes)}"
+                        let meta_st = ui_tstyle(mut v, 10.5, ui.FACE_REGULAR, p.muted)
+                        v.text_box("meta", meta, .Fill, .Hug, meta_st)
+                    })
+                    let restore_st = ui_btn_sm_secondary(mut v)
+                    v.button_styled("restore", "Restore", restore_st, UiMsg.RestoreSnapshot(game_idx, i))
+                })
+            }
+        }
+    })
+}
+
+fn ui_archive_meta(entry: ArchiveEntry, game: Game) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(game.title)
+    b.push_str(" · ")
+    b.push_str(entry.origin)
+    b.push_str(" · ")
+    b.push_str(format_bytes(entry.size_bytes))
+    if entry.migrated_at.len() > 0u64 {
+        b.push_str(" · migrated ")
+        b.push_str(entry.migrated_at)
+    }
+    b.to_str() catch { std.Malformed { .. } => entry.filename.clone() }
+}
+
+fn ui_archive_row(entry: ArchiveEntry, game: Game, archive_dir: str, slot_ix: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let meta = ui_archive_meta(entry, game)
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.col("arc_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            let name_st = ui_tstyle(mut v, 12.5, ui.FACE_MEDIUM, p.text)
+            v.text_box("name", entry.filename, .Fill, .Hug, name_st)
+            let meta_st = ui_tstyle(mut v, 10.5, ui.FACE_REGULAR, p.muted)
+            v.text_box("meta", meta, .Fill, .Hug, meta_st)
+        })
+        let open_st = ui_btn_sm_secondary(mut v)
+        v.button_styled("open_folder", "Open Folder", open_st, UiMsg.OpenFolder(archive_dir.clone()))
+    })
+}
+
+fn ui_detail_archives_card(s: UiState, game: Game, p: Palette, mut v: ui.View<UiMsg>) {
+    let archive_dir = game_archive_dir(s.cfg, game.slug)
+    let card_st = ui_card_style(mut v, p)
+    v.col("archives_card", ui.Box { w: .Fill, h: .Hug, gap: 9.0, style: card_st }, |mut v| {
+        v.row("arc_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui_section_title(mut v, "Archives", p)
+            v.spacer("arc_push", .Fill, .Fixed { pt: 1.0 })
+            let count_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.muted)
+            v.text("arc_count", "${game.archives.len()} archived", count_st)
+        })
+        if game.archives.len() == 0u64 {
+            let none_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.muted)
+            v.text_box("no_arc", "No migrated legacy archives for this game.", .Fill, .Hug, none_st)
+        } else {
+            for ai in 0..game.archives.len() {
+                ui_archive_row(game.archives[ai], game, archive_dir, ai, p, mut v)
+            }
+        }
+    })
+}
+
+fn ui_onboarding_card(game: Game, p: Palette, mut v: ui.View<UiMsg>) {
+    let live_path = if game.live_paths.len() > 0u64 { game.live_paths[0u64].path } else { "" }
+    let snippet = onboarding_snippet(game, live_path)
+    let lines = snippet.split("\n")
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(16.0)
+    })
+    v.col("onboarding_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }, |mut v| {
+        v.row("ob_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui_section_title(mut v, "Agent Onboarding & Heroic Wrapper", p)
+            v.spacer("ob_push", .Fill, .Fixed { pt: 1.0 })
+            let copy_st = ui_btn_sm_secondary(mut v)
+            v.button_styled("copy", "Copy snippet", copy_st, UiMsg.CopySnippet)
+        })
+        let code_st = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.surface, p.canvas, 0.55))
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 }
+        })
+        v.col("code_block", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: code_st }, |mut v| {
+            for li in 0..lines.len() {
+                let line = lines[li]
+                let is_comment = line.starts_with("#")
+                let is_heroic = contains_ci(line, "heroic")
+                let ink = if is_comment {
+                    p.muted
+                } else if is_heroic {
+                    p.archived
+                } else {
+                    p.text
+                }
+                v.col_ix(li, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    let ls = ui_mono_style(mut v, 11.5, ink)
+                    v.text_box("line", line, .Fill, .Hug, ls)
+                })
+            }
+        })
+        let hint_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+        v.text_box("ob_hint", "Paste this into an agent prompt, terminal, or a Heroic games wrapper to reproduce this vault entry.", .Fill, .Hug, hint_st)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Discover view
+// ---------------------------------------------------------------------------
+
+fn ui_draw_discover(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let cand = unmanaged_candidate_indices(s)
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("discover_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                ui_heading(mut v, "Discover", "${cand.len()} unmanaged games found in Heroic, Steam, and /storage/games")
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let scan_st = ui_btn_secondary(mut v)
+                    v.button_styled("scan", "Scan", scan_st, UiMsg.Scan)
+                })
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("discover_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scroll_pad }, |mut v| {
+            let form_st = ui_card_style(mut v, p)
+            v.col("manual_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: form_st }, |mut v| {
+                v.row("manual_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    ui_section_title(mut v, "Add Game Manually", p)
+                    v.spacer("m_push", .Fill, .Fixed { pt: 1.0 })
+                    let hint_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+                    v.text("m_hint", "Register a save path not found by Scan", hint_st)
+                })
+                v.row("manual_fields", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End }, |mut v| {
+                    v.col("f_title", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                        ui_field_label(mut v, "Title", p)
+                        let spec = ui_field_spec_fixed(mut v, 220.0)
+                        v.field("manual_title", "Title", s.manual_title, spec) { move text => UiMsg.ManualTitle(move text) }
+                    })
+                    v.col("f_slug", ui.Box { w: .Fixed { pt: 170.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                        ui_field_label(mut v, "Slug", p)
+                        let spec = ui_field_spec_fixed(mut v, 170.0)
+                        v.field("manual_slug", "Slug (auto)", s.manual_slug, spec) { move text => UiMsg.ManualSlug(move text) }
+                    })
+                    v.col("f_path", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        ui_field_label(mut v, "Live Path", p)
+                        let spec = ui_field_spec_fill(mut v)
+                        v.field("manual_path", "Live Path", s.manual_path, spec) { move text => UiMsg.ManualPath(move text) }
+                    })
+                    let add_st = ui_btn_primary(mut v)
+                    v.button_styled("add_manual", "Add Game", add_st, UiMsg.AddManual)
+                })
+            })
+            if cand.len() == 0u64 {
+                ui_empty_state(mut v, "No unmanaged games found", "Scan Heroic, Steam, and /storage/games to look for games that are not in the vault yet.", "Scan", UiMsg.Scan)
+            } else {
+                for i in 0..cand.len() {
+                    ui_candidate_card(s, p, cand[i], i, mut v)
+                }
+            }
+        })
+    })
+}
+
+fn ui_candidate_card(s: UiState, p: Palette, cand_ix: u64, slot_ix: u64, mut v: ui.View<UiMsg>) {
+    let c = s.candidates[cand_ix]
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(p.card_hover)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+    })
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, style: card_st }, |mut v| {
+        let thumb_st = v.style(ui.Style { radius: 8.0, clip_children: true, border_w: 1.0, border: .Some(p.border) })
+        v.stack("thumb", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 64.0 }, style: thumb_st }, |mut v| {
+            v.canvas_static("art", ui.Size { w: 96.0, h: 64.0 }, |mut ctx| {
+                cover_paint(cover_hash(c.slug), 96.0, 64.0, mut ctx)
+            })
+            let pad_st = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+            v.row("mono_row", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: pad_st }, |mut v| {
+                let mono_st = ui_tstyle(mut v, 19.0, ui.FACE_BOLD, ui.Color.srgb(255u8, 255u8, 255u8, 0.92))
+                v.text("mono", monogram_for(c.title), mono_st)
+            })
+        })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            let title_st = ui_tstyle(mut v, 15.0, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("title", c.title, .Fill, .Hug, title_st)
+            v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui_platform_pill(mut v, "platform", c.platform)
+                let conf = confidence_color(c.confidence)
+                ui_pill(mut v, "confidence", confidence_label(c.confidence), ui.Color.over_srgb(p.card, conf, 0.20), conf)
+                if c.slug.len() > 0u64 {
+                    let slug_st = ui_mono_style(mut v, 10.5, p.muted)
+                    v.text("slug", c.slug, slug_st)
+                }
+            })
+            if c.engine.len() > 0u64 {
+                let eng_st = ui_tstyle(mut v, 11.5, ui.FACE_MEDIUM, p.text_secondary)
+                v.text_box("engine", "Engine: ${c.engine}", .Fill, .Hug, eng_st)
+            }
+            if c.detected_paths.len() == 0u64 {
+                let none_st = ui_tstyle(mut v, 11.5, ui.FACE_REGULAR, p.muted)
+                v.text_box("no_paths", "No live save paths detected yet.", .Fill, .Hug, none_st)
+            } else {
+                v.col("paths", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                    for pi in 0..c.detected_paths.len() {
+                        let spec = c.detected_paths[pi]
+                        v.row_ix(pi, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            let lbl = if spec.label.len() > 0u64 { spec.label } else { "saves" }
+                            let up = ui_tstyle(mut v, 10.0, ui.FACE_SEMIBOLD, p.accent_hover)
+                            v.text("lbl", lbl, up)
+                            let ps = ui_mono_style(mut v, 11.0, p.text_secondary)
+                            v.text_box("path", spec.path, .Fill, .Hug, ps)
+                        })
+                    }
+                })
+            }
+        })
+        let on_st = ui_btn_primary(mut v)
+        v.button_styled("onboard", "Onboard", on_st, UiMsg.Onboard(cand_ix))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Archives view
+// ---------------------------------------------------------------------------
+
+fn ui_draw_archives(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let total = archive_count(s)
+    let bytes = archive_bytes(s)
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("archives_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                ui_heading(mut v, "Archives", "${total} migrated archives · ${format_bytes(bytes)}")
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let refresh_st = ui_btn_secondary(mut v)
+                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                })
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("archives_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: scroll_pad }, |mut v| {
+            if total == 0u64 {
+                ui_empty_state(mut v, "No migrated archives yet", "Legacy zip and archive files migrated during setup will appear here with their origin, size, and folder.", "Scan", UiMsg.Scan)
+            } else {
+                let slot: u64 = 0
+                for gi in 0..s.games.len() {
+                    let game = s.games[gi]
+                    let adir = game_archive_dir(s.cfg, game.slug)
+                    for ai in 0..game.archives.len() {
+                        ui_archive_card(game.archives[ai], game, adir, slot, p, mut v)
+                        slot += 1
+                    }
+                }
+            }
+        })
+    })
+}
+
+fn ui_archive_card(entry: ArchiveEntry, game: Game, archive_dir: str, slot_ix: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let meta = ui_archive_meta(entry, game)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(p.card_hover)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+    })
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: card_st }, |mut v| {
+        let badge_bg = ui.Color.over_srgb(p.card, p.archived, 0.18)
+        let badge_border = ui.Color.over_srgb(p.card, p.archived, 0.42)
+        let badge_st = v.style(ui.Style {
+            bg: .Some(badge_bg)
+            border_w: 1.0
+            border: .Some(badge_border)
+            radius: 10.0
+        })
+        v.col("badge", ui.Box { w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center, style: badge_st }, |mut v| {
+            let bs = ui_tstyle(mut v, 10.5, ui.FACE_BOLD, p.archived)
+            v.text("txt", "ARC", bs)
+        })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            let name_st = ui_tstyle(mut v, 14.0, ui.FACE_SEMIBOLD, p.text)
+            v.text_box("filename", entry.filename, .Fill, .Hug, name_st)
+            let meta_st = ui_tstyle(mut v, 11.5, ui.FACE_REGULAR, p.text_secondary)
+            v.text_box("meta", meta, .Fill, .Hug, meta_st)
+        })
+        let open_st = ui_btn_secondary(mut v)
+        v.button_styled("open_folder", "Open Folder", open_st, UiMsg.OpenFolder(archive_dir.clone()))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Activity view
+// ---------------------------------------------------------------------------
+
+fn ui_event_color(status: str, p: Palette) -> ui.Color {
+    if contains_ci(status, "err") || contains_ci(status, "fail") {
+        p.conflict
+    } else if contains_ci(status, "warn") {
+        p.modified
+    } else if contains_ci(status, "info") || status.len() == 0u64 {
+        p.accent
+    } else {
+        p.synced
+    }
+}
+
+fn ui_draw_activity(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let n = s.activity.len()
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("activity_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                ui_heading(mut v, "Activity", "${n} recorded events · newest first")
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let refresh_st = ui_btn_secondary(mut v)
+                    v.button_styled("refresh", "Refresh", refresh_st, UiMsg.Refresh)
+                })
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("activity_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: scroll_pad }, |mut v| {
+            if n == 0u64 {
+                ui_empty_state(mut v, "No activity yet", "Sync a game, restore a snapshot, or rebuild the registry to see events here.", "Refresh", UiMsg.Refresh)
+            } else {
+                for i in 0..n {
+                    let eix = n - 1u64 - i
+                    ui_activity_card(s.activity[eix], i, p, mut v)
+                }
+            }
+        })
+    })
+}
+
+fn ui_activity_card(e: ActivityEvent, slot_ix: u64, p: Palette, mut v: ui.View<UiMsg>) {
+    let col = ui_event_color(e.status, p)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card)
+        border_w: 1.0
+        border: .Some(p.border)
+        hover_border: .Some(ui.Color.over_srgb(p.border, col, 0.5))
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+    })
+    v.row_ix(slot_ix, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: card_st }, |mut v| {
+        let icon_bg = ui.Color.over_srgb(p.card, col, 0.16)
+        let icon_border = ui.Color.over_srgb(p.card, col, 0.45)
+        let icon_st = v.style(ui.Style {
+            bg: .Some(icon_bg)
+            border_w: 1.0
+            border: .Some(icon_border)
+            radius: 17.0
+            corners: .Circle
+        })
+        v.col("dot_wrap", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: icon_st }, |mut v| {
+            let dot_st = v.style(ui.Style { bg: .Some(col), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot_st })
+        })
+        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+            v.row("line1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let action_st = ui_tstyle(mut v, 13.0, ui.FACE_SEMIBOLD, p.text)
+                v.text("action", e.action, action_st)
+                let status_label_text = if e.status.len() > 0u64 { e.status } else { "ok" }
+                ui_pill(mut v, "status", status_label_text, ui.Color.over_srgb(p.card, col, 0.18), col)
+                if e.slug.len() > 0u64 {
+                    ui_pill(mut v, "slug", e.slug, ui.Color.over_srgb(p.card, p.text, 0.08), p.text_secondary)
+                }
+                v.spacer("line_push", .Fill, .Fixed { pt: 1.0 })
+                let ts_st = ui_mono_style(mut v, 10.5, p.muted)
+                v.text("time", e.timestamp, ts_st)
+            })
+            if e.detail.len() > 0u64 {
+                let d_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary)
+                v.text_box("detail", e.detail, .Fill, .Hug, d_st)
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Settings view
+// ---------------------------------------------------------------------------
+
+fn ui_setting_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, p: Palette) {
+    let row_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+        let lbl_st = ui_tstyle(mut v, 12.0, ui.FACE_MEDIUM, p.text_secondary)
+        v.text_box("label", label, .Fixed { pt: 170.0 }, .Hug, lbl_st)
+        let val_st = ui_mono_style(mut v, 11.5, p.text)
+        v.text_box("value", value, .Fill, .Hug, val_st)
+    })
+}
+
+fn ui_drive_setting_row<Msg>(mut v: ui.View<Msg>, key: str, mounted: bool, p: Palette) {
+    let row_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+        let lbl_st = ui_tstyle(mut v, 12.0, ui.FACE_MEDIUM, p.text_secondary)
+        v.text_box("label", "Drive Mount", .Fixed { pt: 170.0 }, .Hug, lbl_st)
+        let col = if mounted { p.synced } else { p.conflict }
+        v.row("value_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let dot_st = v.style(ui.Style { bg: .Some(col), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            let txt_st = ui_tstyle(mut v, 12.0, ui.FACE_SEMIBOLD, col)
+            v.text("txt", if mounted { "Mounted" } else { "Not mounted" }, txt_st)
+            let hint_st = ui_tstyle(mut v, 11.0, ui.FACE_REGULAR, p.muted)
+            v.text("hint", if mounted { "Google Drive root is reachable" } else { "Google Drive root is offline" }, hint_st)
+        })
+    })
+}
+
+fn ui_draw_settings(s: UiState, p: Palette, mut v: ui.View<UiMsg>) {
+    let header_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 22.0, right: CONTENT_PAD, bottom: 12.0 } })
+    v.col("settings_view", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("header_wrap", ui.Box { w: .Fill, h: .Hug, style: header_pad }, |mut v| {
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                ui_heading(mut v, "Settings", "Vault locations, Drive mount, and maintenance")
+                v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let refresh_st = ui_btn_secondary(mut v)
+                    v.button_styled("refresh", "Refresh Library", refresh_st, UiMsg.Refresh)
+                })
+            })
+        })
+        let scroll_pad = v.style(ui.Style { pad: ui.Insets { left: CONTENT_PAD, top: 2.0, right: CONTENT_PAD, bottom: CONTENT_PAD } })
+        v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: scroll_pad }, |mut v| {
+            let card_st = ui_card_style(mut v, p)
+            v.col("config_card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+                ui_section_title(mut v, "Vault Configuration", p)
+                ui_setting_row(mut v, "row_cloud", "Cloud Root", s.cfg.cloud_root, p)
+                ui_setting_row(mut v, "row_vault", "Local Vault", s.cfg.local_vault, p)
+                ui_setting_row(mut v, "row_heroic", "Heroic Config", s.cfg.heroic_config, p)
+                ui_setting_row(mut v, "row_steam", "Steam Root", s.cfg.steam_root, p)
+                ui_setting_row(mut v, "row_snapshots", "Max Snapshots", "${s.cfg.max_snapshots}", p)
+                ui_drive_setting_row(mut v, "row_drive", s.drive_mounted, p)
+            })
+            let maint_st = ui_card_style(mut v, p)
+            v.col("maintenance_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: maint_st }, |mut v| {
+                ui_section_title(mut v, "Maintenance", p)
+                let desc_st = ui_tstyle(mut v, 12.0, ui.FACE_REGULAR, p.text_secondary)
+                v.text_box("maint_desc", "Rebuild registry.json from the cloud vault, refresh games and statuses from disk, or open the Drive root in your file manager.", .Fill, .Hug, desc_st)
+                v.row("maint_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let rebuild_st = ui_btn_primary(mut v)
+                    v.button_styled("rebuild", "Rebuild Registry", rebuild_st, UiMsg.RebuildRegistry)
+                    let refresh_st = ui_btn_secondary(mut v)
+                    v.button_styled("refresh_library", "Refresh Library", refresh_st, UiMsg.Refresh)
+                    let drive_st = ui_btn_secondary(mut v)
+                    v.button_styled("open_drive_root", "Open Drive Root", drive_st, UiMsg.OpenDriveRoot)
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Demo / test state (pure, headless-frame friendly)
+// ---------------------------------------------------------------------------
+
+priv fn ui_demo_game(slug: str, title: str, platform: GamePlatform, mode: SyncMode, live_path: str, engine: str) -> Game {
+    let paths: Vec<LivePathSpec> = []
+    if live_path.len() > 0u64 {
+        paths.push(LivePathSpec { path: live_path.clone(), label: "saves", subpath: "" })
+    }
+    Game {
+        slug: slug.clone()
+        title: title.clone()
+        platform: platform
+        mode: mode
+        live_paths: paths
+        prefix: ""
+        executable: ""
+        cover_path: ""
+        engine: engine.clone()
+        steam_appid: ""
+        notes: ""
+        tags: []
+        archives: []
+        onboarded_at: "2026-12-21T10-00-00Z"
+        last_synced_at: "2026-12-27T09-30-00Z"
+        last_sync_note: "pushed 2, pulled 0"
+    }
+}
+
+priv fn ui_demo_status(slug: str, title: str, kind: GameStatusKind, lf: u64, lb: u64, rf: u64, rb: u64, ac: u64, ab: u64, sc: u64, cc: u64) -> GameStatus {
+    GameStatus {
+        slug: slug.clone()
+        title: title.clone()
+        kind: kind
+        local_files: lf
+        local_bytes: lb
+        remote_files: rf
+        remote_bytes: rb
+        archive_count: ac
+        archive_bytes: ab
+        snapshot_count: sc
+        conflict_count: cc
+        local_exists: true
+        remote_exists: true
+        summary: "${status_label(kind)}: ${lf} local, ${rf} remote, ${cc} conflicts"
+    }
+}
+
+priv fn ui_demo_snapshots() -> Vec<SnapshotInfo> {
+    let snaps: Vec<SnapshotInfo> = []
+    snaps.push(SnapshotInfo {
+        id: "snap-2026-12-27T09-10-00Z"
+        path: "/home/demo/drive/Backups/GameSaves/games/hades/snapshots/snap-2026-12-27T09-10-00Z"
+        label: "manual checkpoint"
+        file_count: 14
+        total_bytes: 2_048_000
+        created_at: "2026-12-27T09-10-00Z"
+    })
+    snaps.push(SnapshotInfo {
+        id: "snap-2026-12-26T21-45-00Z"
+        path: "/home/demo/drive/Backups/GameSaves/games/hades/snapshots/snap-2026-12-26T21-45-00Z"
+        label: "pre-pull"
+        file_count: 13
+        total_bytes: 1_950_000
+        created_at: "2026-12-26T21-45-00Z"
+    })
+    snaps
+}
+
+/// Rich pure state for `ui_tests.blood` headless frame renders.
+pub fn demo_state() -> UiState {
+    let cfg = default_config("/home/demo")
+    let g_hades = ui_demo_game("hades", "Hades", .Heroic, .CopySync, "/home/demo/Games/Heroic/Prefixes/Hades/drive_c/users/steamuser/Saved Games/Hades", "Unity Mono")
+    let g_hk = ui_demo_game("hollow-knight", "Hollow Knight", .Steam, .CopySync, "/home/demo/.local/share/Steam/steamapps/compatdata/367520/pfx/drive_c/users/steamuser/AppData/LocalLow/Team Cherry/Hollow Knight", "Unity")
+    let g_celeste = ui_demo_game("celeste", "Celeste", .Heroic, .CopySync, "/home/demo/Games/Heroic/Prefixes/Celeste/drive_c/users/steamuser/AppData/Local/Matt Makes Games/Celeste", "XNA/FNA")
+    let g_witcher = ui_demo_game("the-witcher-3", "The Witcher 3", .Heroic, .SymlinkStorage, "/home/demo/Games/Heroic/Prefixes/The Witcher 3/drive_c/users/steamuser/Documents/The Witcher 3", "REDengine")
+    let g_stardew = ui_demo_game("stardew-valley", "Stardew Valley", .LinuxNative, .ArchiveOnly, "", "MonoGame")
+    let g_disco = ui_demo_game("disco-elysium", "Disco Elysium", .Steam, .CopySync, "/home/demo/.local/share/Steam/steamapps/compatdata/632470/pfx/drive_c/users/steamuser/AppData/LocalLow/ZAUM Studio/Disco Elysium", "Unity")
+    let g1 = g_hades
+    g1.archives.push(ArchiveEntry {
+        filename: "hades-legacy-saves.zip"
+        origin: "Heroic legacy backup"
+        size_bytes: 2_400_000
+        sha256: ""
+        migrated_at: "2026-12-20T17-05-00Z"
+    })
+    let g2 = g_stardew
+    g2.archives.push(ArchiveEntry {
+        filename: "StardewValley_1.5_saves.zip"
+        origin: "Steam userdata migration"
+        size_bytes: 4_800_000
+        sha256: ""
+        migrated_at: "2026-12-20T18-12-00Z"
+    })
+    g2.archives.push(ArchiveEntry {
+        filename: "stardew-mods-backup.tar.gz"
+        origin: "Local /storage/games archive"
+        size_bytes: 6_200_000
+        sha256: ""
+        migrated_at: "2026-12-19T09-42-00Z"
+    })
+    let games: Vec<Game> = [g1, g_hk, g_celeste, g_witcher, g2, g_disco]
+    let statuses: Vec<GameStatus> = [
+        ui_demo_status("hades", "Hades", .Synced, 14, 2_048_000, 14, 2_048_000, 1, 2_400_000, 2, 0),
+        ui_demo_status("hollow-knight", "Hollow Knight", .LocalNewer, 9, 1_200_000, 8, 1_100_000, 0, 0, 1, 0),
+        ui_demo_status("celeste", "Celeste", .CloudNewer, 6, 820_000, 7, 910_000, 0, 0, 1, 0),
+        ui_demo_status("the-witcher-3", "The Witcher 3", .Conflict, 22, 12_400_000, 20, 11_800_000, 0, 0, 1, 2),
+        ui_demo_status("stardew-valley", "Stardew Valley", .Archived, 0, 0, 0, 0, 2, 11_000_000, 0, 0),
+        ui_demo_status("disco-elysium", "Disco Elysium", .Missing, 0, 0, 0, 0, 0, 0, 0, 0),
+    ]
+    let candidates: Vec<DiscoveryCandidate> = [
+        DiscoveryCandidate {
+            slug: "ori-and-the-blind-forest"
+            title: "Ori and the Blind Forest"
+            platform: .Heroic
+            executable: "/home/demo/Games/Heroic/Prefixes/Ori/drive_c/Program Files/Ori/Ori.exe"
+            prefix: "/home/demo/Games/Heroic/Prefixes/Ori"
+            cover_path: ""
+            engine: "Unity Mono"
+            steam_appid: ""
+            detected_paths: [LivePathSpec { path: "/home/demo/Games/Heroic/Prefixes/Ori/drive_c/users/steamuser/AppData/LocalLow/Moon Studios/Ori and the Blind Forest", label: "saves", subpath: "" }]
+            confidence: "high"
+            notes: "Found in Heroic library"
+            already_managed: false
+        },
+        DiscoveryCandidate {
+            slug: "tunic"
+            title: "Tunic"
+            platform: .Steam
+            executable: "/home/demo/.local/share/Steam/steamapps/common/TUNIC/Tunic.exe"
+            prefix: "/home/demo/.local/share/Steam/steamapps/compatdata/553420/pfx"
+            cover_path: ""
+            engine: "Unity"
+            steam_appid: "553420"
+            detected_paths: [LivePathSpec { path: "/home/demo/.local/share/Steam/steamapps/compatdata/553420/pfx/drive_c/users/steamuser/AppData/LocalLow/Andrew Shouldice/Tunic", label: "saves", subpath: "" }]
+            confidence: "medium"
+            notes: "Found in Steam library"
+            already_managed: false
+        },
+    ]
+    let activity: Vec<ActivityEvent> = [
+        ActivityEvent { timestamp: "2026-12-27T09-30-00Z", action: "sync", slug: "hades", status: "ok", detail: "pushed 2, pulled 0" },
+        ActivityEvent { timestamp: "2026-12-27T09-12-00Z", action: "snapshot", slug: "hades", status: "ok", detail: "created snap-2026-12-27T09-10-00Z (14 files)" },
+        ActivityEvent { timestamp: "2026-12-26T22-04-00Z", action: "sync", slug: "hollow-knight", status: "error", detail: "conflicts require explicit Push or Pull" },
+        ActivityEvent { timestamp: "2026-12-26T21-45-00Z", action: "restore", slug: "the-witcher-3", status: "warn", detail: "restored 20 files from snap-2026-12-24T18-20-00Z" },
+        ActivityEvent { timestamp: "2026-12-20T18-12-00Z", action: "migrate", slug: "stardew-valley", status: "ok", detail: "migrated 2 legacy archives (10.5 MB)" },
+    ]
+    UiState {
+        cfg: cfg
+        drive_mounted: true
+        games: games
+        statuses: statuses
+        candidates: candidates
+        activity: activity
+        snapshots: ui_demo_snapshots()
+        tab: .Library
+        filter: .All
+        search: ""
+        selected: .None
+        toast: .Some(UiToast { tone: .Info, message: "Vault refreshed from Google Drive." })
+        manual_title: ""
+        manual_slug: ""
+        manual_path: ""
+    }
+}
+
+pub fn demo_state_for(tab: UiTab) -> UiState {
+    let s = demo_state()
+    s.tab = tab
+    s
+}
+
+pub fn demo_detail_state() -> UiState {
+    let s = demo_state()
+    s.tab = .Library
+    s.selected = .Some(0u64)
+    s.snapshots = ui_demo_snapshots()
+    s.toast = .None
+    s
+}
+
+/// Test/helper alias kept explicit for the headless frame check.
+pub fn demo_state_with_toast() -> UiState {
+    let s = demo_state()
+    s.toast = .Some(UiToast { tone: .Warn, message: "Drive is not mounted; showing cached vault." })
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Main frame + entry point
+// ---------------------------------------------------------------------------
+
+/// Pure frame builder for `ui.app.run` (and headless tests).
+pub fn draw_app(s: UiState, mut v: ui.View<UiMsg>) {
+    let p = palette()
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }, |mut v| {
+        ui_draw_sidebar(s, p, mut v)
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            if s.toast is .Some(_) {
+                ui_draw_toast(s, p, mut v)
+            }
+            v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+                if s.selected is .Some(ix) && ix < s.games.len() {
+                    ui_draw_detail(s, ix, p, mut v)
+                } else {
+                    match s.tab {
+                        .Library => ui_draw_library(s, p, mut v),
+                        .Attention => ui_draw_attention(s, p, mut v),
+                        .Discover => ui_draw_discover(s, p, mut v),
+                        .Archives => ui_draw_archives(s, p, mut v),
+                        .Activity => ui_draw_activity(s, p, mut v),
+                        .Settings => ui_draw_settings(s, p, mut v),
+                    }
+                }
+            })
+        })
+    })
+}
+
+/// Opens the Bonfire native dark desktop window (1280 x 800) and runs until closed.
+/// Returns `0` on clean exit, `2` if the window could not be opened.
+pub fn run_ui() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let cfg = load_config(home_dir())
+    let st = ui_new_state(cfg)
+    refresh_all(mut st)
+    ui.app.run("Bonfire", 1280.0, 800.0, move st, draw_app, |mut s: UiState, move msg: UiMsg, mut _cmds: ui.Cmds<UiMsg>| {
+        let effect = navigate(mut s, move msg)
+        perform_effect(mut s, move effect)
+    })
+}

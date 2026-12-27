@@ -1,0 +1,453 @@
+namespace bonfire
+
+@derive(Eq, Copy, Show, std.Json)
+pub enum GamePlatform {
+    Heroic
+    Steam
+    LinuxNative
+    Emulated
+    Archive
+}
+
+@derive(Eq, Copy, Show, std.Json)
+pub enum SyncMode {
+    CopySync
+    SymlinkStorage
+    ArchiveOnly
+}
+
+@derive(Eq, Copy, Show, std.Json)
+pub enum GameStatusKind {
+    Synced
+    LocalNewer
+    CloudNewer
+    Conflict
+    LocalOnly
+    CloudOnly
+    Archived
+    Missing
+    NotConfigured
+}
+
+@derive(Eq, Copy, Show, std.Json)
+pub enum SyncDirection {
+    Auto
+    Push
+    Pull
+}
+
+@derive(Eq, Copy, Show, std.Json)
+pub enum SyncActionKind {
+    PushFile
+    PullFile
+    KeepSame
+    ConflictFile
+    DeleteRemote
+    Skip
+}
+
+@derive(Eq, Copy, Show)
+pub enum UiTab {
+    Library
+    Attention
+    Discover
+    Archives
+    Activity
+    Settings
+}
+
+@derive(Eq, Copy, Show)
+pub enum LibraryFilter {
+    All
+    Synced
+    Modified
+    Conflict
+    Archived
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub cloud_root: str
+    pub local_vault: str
+    pub heroic_config: str
+    pub steam_root: str
+    pub state_dir: str
+    pub games_roots: Vec<str>
+    pub max_snapshots: u64 = 10
+    pub ignore_globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct LivePathSpec {
+    pub path: str
+    pub label: str = "saves"
+    pub subpath: str = ""
+}
+
+@derive(std.Json)
+pub struct ArchiveEntry {
+    pub filename: str
+    pub origin: str
+    pub size_bytes: u64
+    pub sha256: str = ""
+    pub migrated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct Game {
+    pub slug: str
+    pub title: str
+    pub platform: GamePlatform
+    pub mode: SyncMode
+    pub live_paths: Vec<LivePathSpec>
+    pub prefix: str = ""
+    pub executable: str = ""
+    pub cover_path: str = ""
+    pub engine: str = ""
+    pub steam_appid: str = ""
+    pub notes: str = ""
+    pub tags: Vec<str>
+    pub archives: Vec<ArchiveEntry>
+    pub onboarded_at: str = ""
+    pub last_synced_at: str = ""
+    pub last_sync_note: str = ""
+}
+
+@derive(std.Json)
+pub struct FileRecord {
+    pub rel_path: str
+    pub size_bytes: u64
+    pub mtime_sec: i64
+    pub content_hash: str
+}
+
+@derive(std.Json)
+pub struct SyncState {
+    pub slug: str
+    pub synced_at: str
+    pub files: Vec<FileRecord>
+}
+
+@derive(std.Json)
+pub struct SnapshotInfo {
+    pub id: str
+    pub path: str
+    pub label: str = ""
+    pub file_count: u64 = 0
+    pub total_bytes: u64 = 0
+    pub created_at: str = ""
+}
+
+@derive(std.Json)
+pub struct SyncAction {
+    pub kind: SyncActionKind
+    pub rel_path: str
+    pub reason: str
+    pub local_size: u64 = 0
+    pub remote_size: u64 = 0
+}
+
+@derive(std.Json)
+pub struct SyncPlan {
+    pub slug: str
+    pub direction: SyncDirection
+    pub push_count: u64 = 0
+    pub pull_count: u64 = 0
+    pub same_count: u64 = 0
+    pub conflict_count: u64 = 0
+    pub actions: Vec<SyncAction>
+}
+
+@derive(std.Json)
+pub struct SyncResult {
+    pub slug: str
+    pub ok: bool
+    pub message: str
+    pub pushed: u64 = 0
+    pub pulled: u64 = 0
+    pub conflicts: u64 = 0
+    pub snapshot_id: str = ""
+    pub dry_run: bool = false
+}
+
+@derive(std.Json)
+pub struct GameStatus {
+    pub slug: str
+    pub title: str
+    pub kind: GameStatusKind
+    pub local_files: u64 = 0
+    pub local_bytes: u64 = 0
+    pub remote_files: u64 = 0
+    pub remote_bytes: u64 = 0
+    pub archive_count: u64 = 0
+    pub archive_bytes: u64 = 0
+    pub snapshot_count: u64 = 0
+    pub conflict_count: u64 = 0
+    pub local_exists: bool = false
+    pub remote_exists: bool = false
+    pub summary: str = ""
+}
+
+@derive(std.Json)
+pub struct DiscoveryCandidate {
+    pub slug: str
+    pub title: str
+    pub platform: GamePlatform
+    pub executable: str = ""
+    pub prefix: str = ""
+    pub cover_path: str = ""
+    pub engine: str = ""
+    pub steam_appid: str = ""
+    pub detected_paths: Vec<LivePathSpec>
+    pub confidence: str = "medium"
+    pub notes: str = ""
+    pub already_managed: bool = false
+}
+
+@derive(std.Json)
+pub struct ActivityEvent {
+    pub timestamp: str
+    pub action: str
+    pub slug: str = ""
+    pub status: str = "ok"
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+pub struct RegistryEntry {
+    pub slug: str
+    pub title: str
+    pub platform: GamePlatform
+    pub mode: SyncMode
+    pub archive_count: u64 = 0
+    pub last_synced_at: str = ""
+}
+
+@derive(std.Json)
+pub struct Registry {
+    pub version: u64 = 1
+    pub updated_at: str = ""
+    pub cloud_root: str = ""
+    pub games: Vec<RegistryEntry>
+}
+
+@derive(std.Json)
+pub struct MigrationItem {
+    pub source_path: str
+    pub target_path: str
+    pub slug: str
+    pub title: str
+    pub is_archive: bool
+    pub size_bytes: u64 = 0
+    pub sha256: str = ""
+    pub status: str = "planned"
+}
+
+@derive(std.Json)
+pub struct MigrationReport {
+    pub from_dir: str
+    pub dry_run: bool
+    pub copied: u64 = 0
+    pub skipped: u64 = 0
+    pub failed: u64 = 0
+    pub items: Vec<MigrationItem>
+}
+
+pub fn default_ignore_globs() -> Vec<str> {
+    [
+        "cache",
+        "Cache",
+        "DX12",
+        "dxvk",
+        "Temp",
+        "Logs",
+        "logs",
+        "CrashReportClient",
+        "Crashes",
+        "PBZCrashes",
+        "Krash",
+        "WebCache",
+        "fonts",
+        "NGX",
+        "*.upipelinecache",
+        "*.ushaderprecache",
+        "*.log",
+        "*.tmp",
+    ]
+}
+
+pub fn default_config(home: str) -> Config {
+    Config {
+        cloud_root: "${home}/drive/Backups/GameSaves",
+        local_vault: "${home}/.local/share/bonfire/vault",
+        heroic_config: "${home}/.config/heroic",
+        steam_root: "${home}/.local/share/Steam",
+        state_dir: "${home}/.local/state/bonfire",
+        games_roots: ["${home}/Games"],
+        max_snapshots: 10,
+        ignore_globs: default_ignore_globs(),
+    }
+}
+
+pub fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+pub fn to_ascii_lower(c: u8) -> u8 {
+    if (c >= 'A' && c <= 'Z') { c + 32 } else { c }
+}
+
+pub fn slugify(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    let n = input.len()
+    for i in 0..n {
+        let b = input.byte(i)
+        if (is_ascii_alnum(b)) {
+            out.push_byte(to_ascii_lower(b))
+            prev_dash = false
+        } else if (!prev_dash) {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "game" }
+    let trimmed = s.trim()
+    let tlen = trimmed.len()
+    let end = tlen
+    while (end > 0 && trimmed.byte(end - 1) == '-') {
+        end -= 1
+    }
+    if (end == 0) { "game" } else { trimmed[0..end].clone() }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if (bytes < 1024) {
+        "${bytes} B"
+    } else if (bytes < 1024 * 1024) {
+        let kb = bytes / 1024
+        "${kb} KB"
+    } else if (bytes < 1024 * 1024 * 1024) {
+        let mb10 = (bytes * 10) / (1024 * 1024)
+        let whole = mb10 / 10
+        let frac = mb10 % 10
+        "${whole}.${frac} MB"
+    } else {
+        let gb100 = (bytes * 100) / (1024 * 1024 * 1024)
+        let whole = gb100 / 100
+        let frac = gb100 % 100
+        if (frac < 10) { "${whole}.0${frac} GB" } else { "${whole}.${frac} GB" }
+    }
+}
+
+pub fn status_label(k: GameStatusKind) -> str {
+    match k {
+        .Synced => "Synced"
+        .LocalNewer => "Local Newer"
+        .CloudNewer => "Cloud Newer"
+        .Conflict => "Conflict"
+        .LocalOnly => "Local Only"
+        .CloudOnly => "Cloud Only"
+        .Archived => "Archived"
+        .Missing => "Missing"
+        .NotConfigured => "Unconfigured"
+    }
+}
+
+pub fn platform_label(p: GamePlatform) -> str {
+    match p {
+        .Heroic => "Heroic"
+        .Steam => "Steam"
+        .LinuxNative => "Linux"
+        .Emulated => "Emulated"
+        .Archive => "Archive"
+    }
+}
+
+pub fn mode_label(m: SyncMode) -> str {
+    match m {
+        .CopySync => "Copy Sync"
+        .SymlinkStorage => "Symlink Vault"
+        .ArchiveOnly => "Archive Only"
+    }
+}
+
+pub fn path_basename(path: str) -> str {
+    let p = path.clone()
+    while (p.len() > 1 && p.ends_with("/")) {
+        p = p[0..(p.len() - 1)].clone()
+    }
+    let idx: u64 = 0
+    let found = false
+    let n = p.len()
+    for i in 0..n {
+        if (p.byte(i) == '/') {
+            idx = i
+            found = true
+        }
+    }
+    if (found && idx + 1 < n) { p[(idx + 1)..n].clone() } else { p }
+}
+
+pub fn is_archive_name(name: str) -> bool {
+    let lower_bytes = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        lower_bytes.push_byte(to_ascii_lower(name.byte(i)))
+    }
+    let low = lower_bytes.to_str() catch { std.Malformed { .. } => name }
+    low.ends_with(".zip") || low.ends_with(".rar") || low.ends_with(".7z") || low.ends_with(".tar.gz") || low.ends_with(".tar.xz") || low.ends_with(".tar.zst")
+}
+
+pub fn game_dir(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}"
+}
+
+pub fn game_manifest_path(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/game.json"
+}
+
+pub fn game_state_path(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/state.json"
+}
+
+pub fn game_latest_dir(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/latest"
+}
+
+pub fn game_snapshots_dir(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/snapshots"
+}
+
+pub fn game_archive_dir(cfg: Config, slug: str) -> str {
+    "${cfg.cloud_root}/games/${slug}/archive"
+}
+
+pub fn registry_path(cfg: Config) -> str {
+    "${cfg.cloud_root}/registry.json"
+}
+
+pub fn activity_log_path(cfg: Config) -> str {
+    "${cfg.state_dir}/activity.json"
+}
+
+pub fn config_file_path(home: str) -> str {
+    "${home}/.config/bonfire/config.json"
+}
+
+pub fn is_save_ignored(rel_path: str, ignore_globs: [str]) -> bool {
+    for i in 0..ignore_globs.len() {
+        let pat = ignore_globs[i]
+        if (pat.starts_with("*.")) {
+            let ext = pat[1..pat.len()].clone()
+            if (rel_path.ends_with(ext)) {
+                return true
+            }
+        } else {
+            let seg = "/${pat}/"
+            if (rel_path == pat || rel_path.starts_with("${pat}/") || rel_path.ends_with("/${pat}") || rel_path.contains(seg)) {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,1337 @@
+namespace bonfire
+
+// Raw shapes decoded from Heroic's sideload library and GamesConfig files.
+@derive(std.Json)
+struct HeroicInstallJson {
+    executable: str = ""
+}
+
+@derive(std.Json)
+struct HeroicGameJson {
+    runner: str = ""
+    app_name: str = ""
+    title: str = ""
+    folder_name: str = ""
+    art_cover: str = ""
+    art_square: str = ""
+    is_installed: bool = true
+    install: HeroicInstallJson = HeroicInstallJson { executable: "" }
+}
+
+@derive(std.Json)
+struct HeroicLibraryJson {
+    games: Vec<HeroicGameJson>
+}
+
+priv fn lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn push_unique(mut out: Vec<str>, item: str) {
+    for i in 0..out.len() {
+        if (out[i] == item) {
+            return
+        }
+    }
+    out.push(item.clone())
+}
+
+priv fn safe_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(path) catch { std.sys.IoError { .. } => Vec.new() }
+}
+
+priv fn safe_read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn dir_has_entries(path: str) -> bool needs { std.sys.Fs } {
+    safe_list(path).len() > 0
+}
+
+priv fn parent_dir(path: str) -> str {
+    let p = path.clone()
+    while (p.len() > 1 && p.ends_with("/")) {
+        p = p[0..(p.len() - 1)].clone()
+    }
+    let idx: u64 = 0
+    let found = false
+    for i in 0..p.len() {
+        if (p.byte(i) == '/') {
+            idx = i
+            found = true
+        }
+    }
+    if (!found) {
+        return ""
+    }
+    if (idx == 0) {
+        return "/"
+    }
+    p[0..idx].clone()
+}
+
+priv fn strip_extension(name: str) -> str {
+    let dot: u64 = 0
+    let found = false
+    for i in 0..name.len() {
+        if (name.byte(i) == '.') {
+            dot = i
+            found = true
+        }
+    }
+    if (found && dot > 0) {
+        name[0..dot].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn derive_home(cfg: Config) -> str {
+    let suffix = "/.config/heroic"
+    if (!cfg.heroic_config.ends_with(suffix)) {
+        return ""
+    }
+    let end = cfg.heroic_config.len() - suffix.len()
+    if (end == 0) {
+        return ""
+    }
+    cfg.heroic_config[0..end].clone()
+}
+
+priv fn expand_home_path(path: str, cfg: Config) -> str {
+    if (path.is_empty()) {
+        return ""
+    }
+    let home = derive_home(cfg)
+    if (home.is_empty()) {
+        return path.clone()
+    }
+    if (path == "~") {
+        return home
+    }
+    if (path.starts_with("~/")) {
+        return "${home}${path[1..]}"
+    }
+    path.clone()
+}
+
+priv fn decode_heroic_entries(raw: str) -> Vec<HeroicGameJson> {
+    let lib = std.json.decode<HeroicLibraryJson>(raw) catch {
+        std.json.Bad { .. } => HeroicLibraryJson { games: Vec.new() },
+    }
+    lib.games
+}
+
+pub fn parse_heroic_library_json(raw: str) -> Vec<DiscoveryCandidate> {
+    let entries = decode_heroic_entries(raw)
+    let out: Vec<DiscoveryCandidate> = []
+    for g in move entries {
+        if (!g.is_installed) {
+            continue
+        }
+        let title = g.title.trim()
+        if (title.is_empty()) {
+            continue
+        }
+        let exe = g.install.executable.trim()
+        let cover = if (!g.art_cover.trim().is_empty()) {
+            g.art_cover.clone()
+        } else {
+            g.art_square.clone()
+        }
+        out.push(DiscoveryCandidate {
+            slug: slugify(title),
+            title,
+            platform: .Heroic,
+            executable: exe,
+            prefix: "",
+            cover_path: cover,
+            engine: "",
+            steam_appid: "",
+            detected_paths: Vec.new(),
+            confidence: "high",
+            notes: "heroic",
+            already_managed: false,
+        })
+    }
+    out
+}
+
+pub fn parse_heroic_game_prefix(raw: str, app_name: str) -> str {
+    if (raw.is_empty() || app_name.is_empty()) {
+        return ""
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let entry_result = root.get_field(app_name) catch { std.json.Bad { .. } => return "" }
+    let .Some(entry) = entry_result else { return "" }
+    let prefix_result = entry.opt_str("winePrefix") catch { std.json.Bad { .. } => return "" }
+    let .Some(prefix) = prefix_result else { return "" }
+    prefix.trim()
+}
+
+priv fn vdf_values(raw: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if (!t.starts_with("\"")) {
+            continue
+        }
+        let key_end = t.find_from("\"", 1) catch { std.NotFound {} => continue }
+        if (t[1..key_end] != key) {
+            continue
+        }
+        let rest = t[key_end + 1..].trim_start()
+        if (!rest.starts_with("\"")) {
+            continue
+        }
+        let val_end = rest.find_from("\"", 1) catch { std.NotFound {} => continue }
+        out.push(rest[1..val_end].clone())
+    }
+    out
+}
+
+pub fn parse_steam_acf(raw: str) -> Option<(str, str, str)> {
+    let appids = vdf_values(raw, "appid")
+    let names = vdf_values(raw, "name")
+    let dirs = vdf_values(raw, "installdir")
+    if (appids.is_empty() || names.is_empty() || dirs.is_empty()) {
+        return .None
+    }
+    let appid = appids[0].trim()
+    let name = names[0].trim()
+    let installdir = dirs[0].trim()
+    if (appid.is_empty() || name.is_empty() || installdir.is_empty()) {
+        return .None
+    }
+    .Some((appid, name, installdir))
+}
+
+pub fn detect_engine_hint(exe_or_path: str, prefix_save_dirs: [str]) -> str {
+    let hay = lower_str(exe_or_path)
+    for i in 0..prefix_save_dirs.len() {
+        hay.push("/")
+        hay.push(lower_str(prefix_save_dirs[i]))
+    }
+    if (hay.contains("goldberg") && (hay.contains("uplay") || hay.contains("uplayemu"))) {
+        return "Goldberg Uplay"
+    }
+    if (hay.contains("gse saves") || hay.contains("steamemu") || hay.contains("goldberg steamemu")) {
+        return "GSE/SteamEmu"
+    }
+    if (hay.contains("renpy") || hay.contains("ren'py")) {
+        return "Ren'Py"
+    }
+    if (hay.contains("rockstar")) {
+        return "Rockstar"
+    }
+    if (hay.contains("ubisoft") || hay.contains("uplay")) {
+        return "Ubisoft"
+    }
+    if (hay.contains("unreal")
+        || hay.contains("/saved/savegames")
+        || hay.contains("/saved/")
+        || hay.ends_with("/saved")
+        || hay.contains("win64-shipping")
+        || hay.contains("win64_shipping")
+        || hay.ends_with("-shipping.exe"))
+    {
+        return "Unreal"
+    }
+    if (hay.contains("locallow") || hay.contains("unity") || hay.contains("_data")) {
+        return "Unity"
+    }
+    if (hay.contains("gamemaker") || hay.contains("game maker") || hay.contains("yoyo") || hay.contains("data.win")) {
+        return "GameMaker"
+    }
+    ""
+}
+
+priv fn canonical_token(raw: str) -> str {
+    let low = lower_str(raw)
+    if (low == "one" || low == "i") { return "1" }
+    if (low == "two" || low == "ii") { return "2" }
+    if (low == "three" || low == "iii") { return "3" }
+    if (low == "four" || low == "iv") { return "4" }
+    if (low == "five" || low == "v") { return "5" }
+    if (low == "six" || low == "vi") { return "6" }
+    if (low == "seven" || low == "vii") { return "7" }
+    if (low == "eight" || low == "viii") { return "8" }
+    if (low == "nine" || low == "ix") { return "9" }
+    if (low == "ten" || low == "x") { return "10" }
+    low
+}
+
+priv fn normalized_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (is_ascii_alnum(b)) {
+            cur.push_byte(to_ascii_lower(b))
+        } else if (b == '\'') {
+            // Apostrophes stay inside a word: "Assassin's" -> "assassins".
+        } else if (cur.len() > 0) {
+            let raw = std.text.from_utf8_slice(cur.view_of()) catch { std.Malformed { .. } => "" }
+            if (!raw.is_empty()) {
+                out.push(canonical_token(raw))
+            }
+            cur.clear()
+        }
+    }
+    if (cur.len() > 0) {
+        let raw = std.text.from_utf8_slice(cur.view_of()) catch { std.Malformed { .. } => "" }
+        if (!raw.is_empty()) {
+            out.push(canonical_token(raw))
+        }
+    }
+    out
+}
+
+priv fn is_title_stopword(tok: str) -> bool {
+    tok == "the" || tok == "of" || tok == "a" || tok == "an" || tok == "and"
+}
+
+priv fn is_generic_exe_token(tok: str) -> bool {
+    tok == "exe"
+        || tok == "launcher"
+        || tok == "game"
+        || tok == "start"
+        || tok == "run"
+        || tok == "sh"
+        || tok == "app"
+        || tok == "play"
+        || tok == "bin"
+        || tok == "x86"
+        || tok == "x64"
+}
+
+priv fn token_matches(needle: str, hay: [str]) -> bool {
+    for i in 0..hay.len() {
+        let h = hay[i]
+        if (h == needle) {
+            return true
+        }
+        if (needle.len() >= 3 && h.len() >= 3 && (h.contains(needle) || needle.contains(h))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_tokens_match(needles: Vec<str>, hay: [str]) -> bool {
+    if (needles.len() == 0) {
+        return false
+    }
+    for i in 0..needles.len() {
+        if (!token_matches(needles[i], hay)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn title_acronym(tokens: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if (t.len() > 0) {
+            out.push_byte(t.byte(0))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn acronym_contains(acronym: str, hay: [str]) -> bool {
+    for i in 0..hay.len() {
+        let h = hay[i]
+        if (h.len() >= 2 && (h == acronym || h.contains(acronym))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exe_stem_tokens(exe: str) -> Vec<str> {
+    let base = path_basename(exe)
+    let stem = strip_extension(base)
+    let raw_tokens = normalized_tokens(stem)
+    let out: Vec<str> = []
+    for i in 0..raw_tokens.len() {
+        let t = raw_tokens[i]
+        if (!is_generic_exe_token(t) && t.len() >= 2) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn any_exe_token_matches(tokens: Vec<str>, hay: [str]) -> bool {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if (t.len() >= 3 && token_matches(t, hay)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_live_path(out: Vec<LivePathSpec>, path: str) -> bool {
+    for i in 0..out.len() {
+        if (out[i].path == path) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn match_save_dirs_for_game(title: str, exe: str, candidate_dirs: [str]) -> Vec<LivePathSpec> {
+    let title_all = normalized_tokens(title)
+    let title_tokens: Vec<str> = []
+    for i in 0..title_all.len() {
+        let t = title_all[i]
+        if (!is_title_stopword(t)) {
+            title_tokens.push(t.clone())
+        }
+    }
+    let exe_tokens = exe_stem_tokens(exe)
+    let acronym = title_acronym(title_tokens)
+    let out: Vec<LivePathSpec> = []
+    for i in 0..candidate_dirs.len() {
+        let dir = candidate_dirs[i]
+        let hay = normalized_tokens(relative_to_user(dir))
+        let title_hit = all_tokens_match(title_tokens, hay)
+        let acronym_hit = acronym.len() >= 2 && acronym_contains(acronym, hay)
+        let exe_hit = any_exe_token_matches(exe_tokens, hay)
+        if (title_hit || acronym_hit || exe_hit) {
+            if (!has_live_path(out, dir)) {
+                out.push(LivePathSpec { path: dir.clone(), label: "saves", subpath: "" })
+            }
+        }
+    }
+    out
+}
+
+// Wine prefixes repeat drive_c/users/<user>/ in front of every save path; matching on what
+// follows keeps prefix names like "shared" out of the game-title comparison.
+priv fn relative_to_user(path: str) -> str {
+    let low = lower_str(path)
+    let needle = "/drive_c/users/"
+    let idx = low.find(needle) catch { std.NotFound {} => return path.clone() }
+    let after = idx + needle.len()
+    let user_end = low.find_from("/", after) catch { std.NotFound {} => return "" }
+    let start = user_end + 1
+    if (start < path.len()) {
+        path[start..].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn is_system_dir_name(name: str) -> bool {
+    let low = lower_str(name)
+    low == "microsoft"
+        || low == "windows"
+        || low == "packages"
+        || low == "programs"
+        || low == "google"
+        || low == "mozilla"
+        || low == "temp"
+        || low == "dxvk"
+        || low == "cache"
+        || low == "logs"
+        || low == "crashdumps"
+        || low == "crashreportclient"
+        || low == "crashes"
+        || low == "connecteddevicesplatform"
+        || low == "d3dscache"
+        || low == "virtualstore"
+        || low == "comms"
+        || low == "squirreltemp"
+        || low == "nvidia"
+        || low == "amd"
+        || low == "webcache"
+        || low == "fonts"
+        || low == "ngx"
+}
+
+priv fn is_document_junk(low: str) -> bool {
+    low == "downloads"
+        || low == "music"
+        || low == "pictures"
+        || low == "videos"
+        || low == "templates"
+        || low == "favorites"
+        || low == "links"
+        || low == "desktop"
+        || low == "contacts"
+        || low == "searches"
+        || low == "saved games"
+        || low == "my games"
+}
+
+priv fn is_document_wrapper(low: str) -> bool {
+    low == "rockstar games"
+        || low == "ubisoft"
+        || low == "ubisoft entertainment"
+        || low == "ea games"
+        || low == "electronic arts"
+        || low == "2k games"
+        || low == "bethesda softworks"
+        || low == "cd projekt red"
+        || low == "paradox interactive"
+}
+
+priv fn is_local_wrapper(low: str) -> bool {
+    low == "ubisoft"
+        || low == "rockstar games"
+        || low == "remedy"
+        || low == "beamng"
+        || low == "ea games"
+        || low == "electronic arts"
+        || low == "2k games"
+        || low == "bethesda softworks"
+        || low == "cd projekt red"
+        || low == "paradox interactive"
+}
+
+priv fn is_asset_dir_name(low: str) -> bool {
+    low == "streamingassets"
+        || low == "managed"
+        || low == "plugins"
+        || low == "resources"
+        || low == "monobleedingedge"
+        || low == "engine"
+        || low == "binaries"
+        || low == "content"
+        || low == "_commonredist"
+        || low == "commonredist"
+        || low == "redist"
+        || low == "redistributable"
+        || low == "directx"
+        || low == "vcredist"
+        || low == "audio"
+        || low == "video"
+        || low == "videos"
+        || low == "lang"
+        || low == "movie"
+        || low == "movies"
+        || low == "music"
+        || low == "textures"
+        || low == "shaders"
+        || low == "localization"
+        || low == "paks"
+        || low == "physx"
+        || low == "support"
+        || low == "installerresources"
+}
+
+priv fn add_dir_candidate(mut out: Vec<str>, abs: str, rel: str, ignore_globs: [str]) needs { std.sys.Fs } {
+    if (is_save_ignored(rel, ignore_globs)) {
+        return
+    }
+    let name = path_basename(abs)
+    if (is_system_dir_name(name)) {
+        return
+    }
+    if (!dir_has_entries(abs)) {
+        return
+    }
+    push_unique(mut out, abs)
+}
+
+priv fn scan_user_dirs(
+    user_dir: str,
+    user_rel: str,
+    ignore_globs: [str],
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    // Saved Games/<game>
+    let sg = std.path.join(user_dir, "Saved Games")
+    let sg_rel = std.path.join(user_rel, "Saved Games")
+    for e in safe_list(sg) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        add_dir_candidate(mut out, std.path.join(sg, e.name), std.path.join(sg_rel, e.name), ignore_globs)
+    }
+
+    // Documents/My Games/<game>
+    let docs = std.path.join(user_dir, "Documents")
+    let docs_rel = std.path.join(user_rel, "Documents")
+    let my_games = std.path.join(docs, "My Games")
+    let my_games_rel = std.path.join(docs_rel, "My Games")
+    for e in safe_list(my_games) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        add_dir_candidate(mut out, std.path.join(my_games, e.name), std.path.join(my_games_rel, e.name), ignore_globs)
+    }
+
+    // Documents/<game> and Documents/<publisher>/<game>
+    for e in safe_list(docs) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        let low = lower_str(e.name)
+        if (is_document_junk(low) || is_system_dir_name(e.name)) {
+            continue
+        }
+        let abs = std.path.join(docs, e.name)
+        let rel = std.path.join(docs_rel, e.name)
+        if (is_document_wrapper(low)) {
+            for g in safe_list(abs) {
+                if (g.kind != .Dir) {
+                    continue
+                }
+                add_dir_candidate(mut out, std.path.join(abs, g.name), std.path.join(rel, g.name), ignore_globs)
+            }
+        } else {
+            add_dir_candidate(mut out, abs, rel, ignore_globs)
+        }
+    }
+
+    // AppData/LocalLow/<company>/<game>
+    let local_low = std.path.join(std.path.join(user_dir, "AppData"), "LocalLow")
+    let local_low_rel = std.path.join(std.path.join(user_rel, "AppData"), "LocalLow")
+    for company in safe_list(local_low) {
+        if (company.kind != .Dir) {
+            continue
+        }
+        let c_abs = std.path.join(local_low, company.name)
+        let c_rel = std.path.join(local_low_rel, company.name)
+        if (is_system_dir_name(company.name) || is_save_ignored(c_rel, ignore_globs)) {
+            continue
+        }
+        for g in safe_list(c_abs) {
+            if (g.kind != .Dir) {
+                continue
+            }
+            add_dir_candidate(mut out, std.path.join(c_abs, g.name), std.path.join(c_rel, g.name), ignore_globs)
+        }
+    }
+
+    // AppData/Local/<game> and AppData/Local/<vendor>/<game>
+    let local = std.path.join(std.path.join(user_dir, "AppData"), "Local")
+    let local_rel = std.path.join(std.path.join(user_rel, "AppData"), "Local")
+    for e in safe_list(local) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        let low = lower_str(e.name)
+        let abs = std.path.join(local, e.name)
+        let rel = std.path.join(local_rel, e.name)
+        if (is_system_dir_name(e.name) || is_save_ignored(rel, ignore_globs)) {
+            continue
+        }
+        if (is_local_wrapper(low)) {
+            for g in safe_list(abs) {
+                if (g.kind != .Dir) {
+                    continue
+                }
+                add_dir_candidate(mut out, std.path.join(abs, g.name), std.path.join(rel, g.name), ignore_globs)
+            }
+        } else {
+            add_dir_candidate(mut out, abs, rel, ignore_globs)
+        }
+    }
+
+    // AppData/Roaming/<game>; Ren'Py keeps per-game folders, emulators keep a shared folder.
+    let roaming = std.path.join(std.path.join(user_dir, "AppData"), "Roaming")
+    let roaming_rel = std.path.join(std.path.join(user_rel, "AppData"), "Roaming")
+    for e in safe_list(roaming) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        let low = lower_str(e.name)
+        let abs = std.path.join(roaming, e.name)
+        let rel = std.path.join(roaming_rel, e.name)
+        if (is_system_dir_name(e.name) || is_save_ignored(rel, ignore_globs)) {
+            continue
+        }
+        if (low == "renpy" || e.name.starts_with(".")) {
+            for g in safe_list(abs) {
+                if (g.kind != .Dir) {
+                    continue
+                }
+                add_dir_candidate(mut out, std.path.join(abs, g.name), std.path.join(rel, g.name), ignore_globs)
+            }
+        } else {
+            add_dir_candidate(mut out, abs, rel, ignore_globs)
+        }
+    }
+}
+
+pub fn scan_prefix_save_dirs(prefix_dir: str, ignore_globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (prefix_dir.is_empty()) {
+        return out
+    }
+    let users_dir = std.path.join(std.path.join(prefix_dir, "drive_c"), "users")
+    for u in safe_list(users_dir) {
+        if (u.kind != .Dir) {
+            continue
+        }
+        let low = lower_str(u.name)
+        if (low == "public" || low == "default" || low == "defaultuser0") {
+            continue
+        }
+        let user_dir = std.path.join(users_dir, u.name)
+        let user_rel = std.path.join("drive_c/users", u.name)
+        scan_user_dirs(user_dir, user_rel, ignore_globs, mut out)
+    }
+    out
+}
+
+priv fn dirs_to_live_paths(dirs: [str]) -> Vec<LivePathSpec> {
+    let out: Vec<LivePathSpec> = []
+    for i in 0..dirs.len() {
+        out.push(LivePathSpec { path: dirs[i].clone(), label: "saves", subpath: "" })
+    }
+    out
+}
+
+priv fn live_paths_to_strs(paths: [LivePathSpec]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..paths.len() {
+        out.push(paths[i].path.clone())
+    }
+    out
+}
+
+priv fn scan_save_dirs_recursive(
+    dir: str,
+    rel: str,
+    depth: u64,
+    max_depth: u64,
+    ignore_globs: [str],
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    for e in safe_list(dir) {
+        if (e.kind != .Dir) {
+            continue
+        }
+        let low = lower_str(e.name)
+        let child_abs = std.path.join(dir, e.name)
+        let child_rel = if (rel.is_empty()) {
+            e.name.clone()
+        } else {
+            std.path.join(rel, e.name)
+        }
+        if (is_system_dir_name(e.name) || is_save_ignored(child_rel, ignore_globs) || is_asset_dir_name(low)) {
+            continue
+        }
+        if (low == "saves" || low == "savegames" || low == "save data" || low == "save_data" || low == "save") {
+            add_dir_candidate(mut out, child_abs, child_rel, ignore_globs)
+            continue
+        }
+        if (low == "saved") {
+            let found_savegames = false
+            for g in safe_list(child_abs) {
+                if (g.kind == .Dir && lower_str(g.name) == "savegames") {
+                    add_dir_candidate(mut out, std.path.join(child_abs, g.name), std.path.join(child_rel, g.name), ignore_globs)
+                    found_savegames = true
+                }
+            }
+            if (!found_savegames) {
+                add_dir_candidate(mut out, child_abs, child_rel, ignore_globs)
+            }
+            continue
+        }
+        if (depth < max_depth) {
+            scan_save_dirs_recursive(child_abs, child_rel, depth + 1, max_depth, ignore_globs, mut out)
+        }
+    }
+}
+
+pub fn scan_game_save_dirs(game_dir: str, ignore_globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (game_dir.is_empty()) {
+        return out
+    }
+    scan_save_dirs_recursive(game_dir, "", 0, 4, ignore_globs, mut out)
+    out
+}
+
+priv fn is_excluded_exe_name(low: str) -> bool {
+    low.contains("unins")
+        || low.contains("vcredist")
+        || low.contains("vc_redist")
+        || low.contains("dxsetup")
+        || low.contains("dxwebsetup")
+        || low.contains("physx")
+        || low.contains("setup")
+        || low.contains("installer")
+        || low.contains("crashhandler")
+        || low.contains("epicwebhelper")
+        || low.contains("crashpad")
+        || low.contains("checkenv")
+        || low.contains("redist")
+        || low.contains("dotnet")
+        || low.contains("ue4prereq")
+        || low.contains("ueprereq")
+        || low.contains("easyanticheat")
+        || low.contains("battleye")
+        || low.contains("beclient")
+        || low.contains("launcher")
+        || low.contains("uninstaller")
+}
+
+priv fn is_exe_candidate_name(low: str) -> bool {
+    if (is_excluded_exe_name(low)) {
+        return false
+    }
+    low.ends_with(".exe")
+        || low.ends_with(".sh")
+        || low.ends_with(".appimage")
+        || low.ends_with(".x86_64")
+}
+
+priv fn collect_executables(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    for e in safe_list(dir) {
+        let abs = std.path.join(dir, e.name)
+        let low = lower_str(e.name)
+        if (e.kind == .File) {
+            if (is_exe_candidate_name(low)) {
+                push_unique(mut out, abs)
+            }
+            continue
+        }
+        if (e.kind != .Dir) {
+            continue
+        }
+        if (is_system_dir_name(e.name) || is_asset_dir_name(low)) {
+            continue
+        }
+        if (depth < max_depth) {
+            collect_executables(abs, depth + 1, max_depth, mut out)
+        }
+    }
+}
+
+priv fn score_executable(path: str, title: str, depth: u64) -> i64 {
+    let base = path_basename(path)
+    let stem = strip_extension(base)
+    let stem_tokens_all = normalized_tokens(stem)
+    let stem_tokens: Vec<str> = []
+    for i in 0..stem_tokens_all.len() {
+        let t = stem_tokens_all[i]
+        if (!is_generic_exe_token(t)) {
+            stem_tokens.push(t.clone())
+        }
+    }
+    let title_all = normalized_tokens(title)
+    let title_tokens: Vec<str> = []
+    for i in 0..title_all.len() {
+        let t = title_all[i]
+        if (!is_title_stopword(t)) {
+            title_tokens.push(t.clone())
+        }
+    }
+    let score: i64 = 0 - (depth.to_i64() * 5)
+    let low_stem = lower_str(stem)
+    let low_title = lower_str(title)
+    let joined_title: str = std.text.join(title_tokens, "")
+    let joined_stem: str = std.text.join(stem_tokens, "")
+    if (!low_title.is_empty() && low_stem == low_title) {
+        score += 120
+    } else if (!joined_title.is_empty() && (joined_stem == joined_title || joined_stem.contains(joined_title))) {
+        score += 100
+    }
+    for i in 0..title_tokens.len() {
+        if (token_matches(title_tokens[i], stem_tokens)) {
+            score += 20
+        }
+    }
+    let acronym = title_acronym(title_tokens)
+    if (acronym.len() >= 2 && (low_stem == acronym || low_stem.contains(acronym) || stem_tokens.len() > 0 && token_matches(acronym, stem_tokens))) {
+        score += 60
+    }
+    let low_path = lower_str(path)
+    if (low_path.contains("binaries/win64") || low_path.contains("binaries\\win64")) {
+        score += 15
+    }
+    if (low_path.ends_with(".exe")) {
+        score += 5
+    }
+    score
+}
+
+pub fn find_game_executable(game_dir: str, title: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    collect_executables(game_dir, 0, 4, mut candidates)
+    if (candidates.is_empty()) {
+        return ""
+    }
+    let best = ""
+    let best_score: i64 = -1_000_000
+    for i in 0..candidates.len() {
+        let path = candidates[i]
+        let depth_guess = std.text.count(path, "/")
+        let s = score_executable(path, title, depth_guess)
+        if (s > best_score) {
+            best_score = s
+            best = path.clone()
+        }
+    }
+    best
+}
+
+priv fn detect_engine_from_exe(exe_path: str) -> str needs { std.sys.Fs } {
+    if (exe_path.is_empty()) {
+        return ""
+    }
+    let exe_low = lower_str(exe_path)
+    let dir = parent_dir(exe_path)
+    if (dir.is_empty()) {
+        return ""
+    }
+    let renpy = false
+    let unreal = false
+    let unity = false
+    let gamemaker = false
+    for e in safe_list(dir) {
+        let low = lower_str(e.name)
+        if (low == "renpy" || low == "renpy.exe" || low.ends_with(".rpa")) {
+            renpy = true
+        }
+        if (low == "engine" || low.ends_with(".uproject")) {
+            unreal = true
+        }
+        if (low == "unityplayer.dll" || (e.kind == .Dir && low.ends_with("_data"))) {
+            unity = true
+        }
+        if (low == "data.win") {
+            gamemaker = true
+        }
+    }
+    if (exe_low.contains("win64-shipping") || exe_low.contains("-shipping.exe")) {
+        unreal = true
+    }
+    if (renpy) { return "Ren'Py" }
+    if (unreal) { return "Unreal" }
+    if (unity) { return "Unity" }
+    if (gamemaker) { return "GameMaker" }
+    ""
+}
+
+priv fn heroic_shared_prefix(cfg: Config) -> str {
+    let home = derive_home(cfg)
+    if (home.is_empty()) {
+        return ""
+    }
+    "${home}/Games/Heroic/Prefixes/shared"
+}
+
+priv fn discover_heroic(cfg: Config) -> Vec<DiscoveryCandidate> needs { std.sys.Fs } {
+    let out: Vec<DiscoveryCandidate> = []
+    let lib_path = std.path.join(cfg.heroic_config, "sideload_apps/library.json")
+    let raw = safe_read_text(lib_path)
+    if (raw.is_empty()) {
+        return out
+    }
+    let entries = decode_heroic_entries(raw)
+    let shared_prefix = heroic_shared_prefix(cfg)
+    for g in move entries {
+        if (!g.is_installed) {
+            continue
+        }
+        let title = g.title.trim()
+        if (title.is_empty()) {
+            continue
+        }
+        let app_name = g.app_name.trim()
+        let prefix = ""
+        if (!app_name.is_empty()) {
+            let config_path = std.path.join(cfg.heroic_config, "GamesConfig/${app_name}.json")
+            let config_raw = safe_read_text(config_path)
+            if (!config_raw.is_empty()) {
+                prefix = parse_heroic_game_prefix(config_raw, app_name)
+            }
+        }
+        let using_shared = false
+        if (prefix.is_empty() && !shared_prefix.is_empty()) {
+            prefix = shared_prefix.clone()
+            using_shared = true
+        }
+        let exe = g.install.executable.trim()
+        let dirs: Vec<str> = []
+        if (!prefix.is_empty()) {
+            dirs = scan_prefix_save_dirs(prefix, cfg.ignore_globs)
+        }
+        let paths: Vec<LivePathSpec> = []
+        let detect_dirs: Vec<str> = []
+        if (using_shared) {
+            paths = match_save_dirs_for_game(title, exe, dirs)
+            detect_dirs = live_paths_to_strs(paths)
+        } else {
+            paths = dirs_to_live_paths(dirs)
+            detect_dirs = dirs.clone()
+        }
+        let engine = detect_engine_hint(exe, detect_dirs)
+        if (engine.is_empty()) {
+            engine = detect_engine_from_exe(exe)
+        }
+        let cover = if (!g.art_cover.trim().is_empty()) {
+            g.art_cover.clone()
+        } else {
+            g.art_square.clone()
+        }
+        let confidence = if (paths.len() > 0) { "high" } else if (!exe.is_empty() || !prefix.is_empty()) { "medium" } else { "low" }
+        out.push(DiscoveryCandidate {
+            slug: slugify(title),
+            title,
+            platform: .Heroic,
+            executable: exe,
+            prefix,
+            cover_path: cover,
+            engine,
+            steam_appid: "",
+            detected_paths: paths,
+            confidence,
+            notes: "heroic",
+            already_managed: false,
+        })
+    }
+    out
+}
+
+priv fn discover_steam(cfg: Config) -> Vec<DiscoveryCandidate> needs { std.sys.Fs } {
+    let out: Vec<DiscoveryCandidate> = []
+    let libs: Vec<str> = []
+    push_unique(mut libs, cfg.steam_root)
+    let vdf_path = std.path.join(cfg.steam_root, "steamapps/libraryfolders.vdf")
+    let vdf_raw = safe_read_text(vdf_path)
+    if (!vdf_raw.is_empty()) {
+        let paths = vdf_values(vdf_raw, "path")
+        for i in 0..paths.len() {
+            push_unique(mut libs, paths[i])
+        }
+    }
+    for i in 0..libs.len() {
+        let steamapps = std.path.join(libs[i], "steamapps")
+        let entries = safe_list(steamapps)
+        for e in entries {
+            if (e.kind != .File) {
+                continue
+            }
+            if (!e.name.starts_with("appmanifest_") || !e.name.ends_with(".acf")) {
+                continue
+            }
+            let acf_path = std.path.join(steamapps, e.name)
+            let raw = safe_read_text(acf_path)
+            let info = parse_steam_acf(raw)
+            if (info is .Some(pair)) {
+                let (appid, name, installdir) = pair
+                let title = name.trim()
+                let low_name = lower_str(title)
+                let low_dir = lower_str(installdir)
+                if (low_name.starts_with("steam linux runtime")
+                    || low_name.starts_with("proton ")
+                    || low_name == "proton experimental"
+                    || low_name == "proton hotfix"
+                    || low_dir.starts_with("steamlinuxruntime"))
+                {
+                    continue
+                }
+                let common_dir = std.path.join(std.path.join(steamapps, "common"), installdir)
+                let exe = find_game_executable(common_dir, title)
+                let dirs: Vec<str> = []
+                let prefix = std.path.join(std.path.join(std.path.join(steamapps, "compatdata"), appid), "pfx")
+                let pdirs = scan_prefix_save_dirs(prefix, cfg.ignore_globs)
+                for k in 0..pdirs.len() {
+                    push_unique(mut dirs, pdirs[k])
+                }
+                let gdirs = scan_game_save_dirs(common_dir, cfg.ignore_globs)
+                for k in 0..gdirs.len() {
+                    push_unique(mut dirs, gdirs[k])
+                }
+                let paths = dirs_to_live_paths(dirs)
+                let engine = detect_engine_hint(exe, dirs)
+                if (engine.is_empty()) {
+                    engine = detect_engine_from_exe(exe)
+                }
+                let confidence = if (paths.len() > 0) { "high" } else if (!exe.is_empty()) { "medium" } else { "low" }
+                out.push(DiscoveryCandidate {
+                    slug: slugify(title),
+                    title,
+                    platform: .Steam,
+                    executable: exe,
+                    prefix,
+                    cover_path: "",
+                    engine,
+                    steam_appid: appid,
+                    detected_paths: paths,
+                    confidence,
+                    notes: "steam",
+                    already_managed: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn clean_title(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b == '-' || b == '_') {
+            if (!prev_space) {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if (b == ' ' || b == '\t') {
+            if (!prev_space) {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => raw.clone() }
+    s.trim()
+}
+
+priv fn strip_archive_extension(name: str) -> str {
+    let low = lower_str(name)
+    let suffixes = [".tar.zst", ".tar.xz", ".tar.gz", ".zip", ".rar", ".7z"]
+    for i in 0..suffixes.len() {
+        let suffix = suffixes[i]
+        if (low.ends_with(suffix) && name.len() > suffix.len()) {
+            return name[0..(name.len() - suffix.len())].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn discover_games_roots(cfg: Config) -> Vec<DiscoveryCandidate> needs { std.sys.Fs } {
+    let out: Vec<DiscoveryCandidate> = []
+    for i in 0..cfg.games_roots.len() {
+        let root = cfg.games_roots[i]
+        let entries = safe_list(root)
+        for e in entries {
+            if (e.name.starts_with(".")) {
+                continue
+            }
+            let abs = std.path.join(root, e.name)
+            if (e.kind == .File) {
+                if (!is_archive_name(e.name)) {
+                    continue
+                }
+                let title = clean_title(strip_archive_extension(e.name))
+                if (title.is_empty()) {
+                    continue
+                }
+                out.push(DiscoveryCandidate {
+                    slug: slugify(title),
+                    title,
+                    platform: .Archive,
+                    executable: abs,
+                    prefix: "",
+                    cover_path: "",
+                    engine: "",
+                    steam_appid: "",
+                    detected_paths: Vec.new(),
+                    confidence: "low",
+                    notes: "archive",
+                    already_managed: false,
+                })
+                continue
+            }
+            if (e.kind != .Dir) {
+                continue
+            }
+            let low = lower_str(e.name)
+            if (low == "game-saves" || low == "saves" || low == "savegames") {
+                continue
+            }
+            let title = clean_title(e.name)
+            if (title.is_empty()) {
+                continue
+            }
+            let exe = find_game_executable(abs, title)
+            if (exe.is_empty()) {
+                continue
+            }
+            let dirs = scan_game_save_dirs(abs, cfg.ignore_globs)
+            let paths = dirs_to_live_paths(dirs)
+            let engine = detect_engine_hint(exe, dirs)
+            if (engine.is_empty()) {
+                engine = detect_engine_from_exe(exe)
+            }
+            let low_exe = lower_str(exe)
+            let platform: GamePlatform = if (low_exe.ends_with(".exe")) { .Emulated } else { .LinuxNative }
+            let confidence = if (paths.len() > 0) { "high" } else { "medium" }
+            out.push(DiscoveryCandidate {
+                slug: slugify(title),
+                title,
+                platform,
+                executable: exe,
+                prefix: "",
+                cover_path: "",
+                engine,
+                steam_appid: "",
+                detected_paths: paths,
+                confidence,
+                notes: "games_root",
+                already_managed: false,
+            })
+        }
+    }
+    out
+}
+
+priv fn has_candidate(cands: [DiscoveryCandidate], cand: DiscoveryCandidate) -> bool {
+    for i in 0..cands.len() {
+        let c = cands[i]
+        if (c.slug == cand.slug) {
+            return true
+        }
+        if (c.executable.len() > 0 && cand.executable.len() > 0 && c.executable == cand.executable) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_managed_slug(managed: [Game], slug: str) -> bool {
+    for i in 0..managed.len() {
+        if (managed[i].slug == slug) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn discover_games(cfg: Config, managed: [Game]) -> Vec<DiscoveryCandidate> needs { std.sys.Fs } {
+    let merged: Vec<DiscoveryCandidate> = []
+    for c in discover_heroic(cfg) {
+        if (!has_candidate(merged, c)) {
+            merged.push(c.clone())
+        }
+    }
+    for c in discover_steam(cfg) {
+        if (!has_candidate(merged, c)) {
+            merged.push(c.clone())
+        }
+    }
+    for c in discover_games_roots(cfg) {
+        if (!has_candidate(merged, c)) {
+            merged.push(c.clone())
+        }
+    }
+    let out: Vec<DiscoveryCandidate> = []
+    for i in 0..merged.len() {
+        let c = merged[i].clone()
+        if (is_managed_slug(managed, c.slug)) {
+            c.already_managed = true
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn find_candidate_by_name(cfg: Config, query: str) -> Option<DiscoveryCandidate> needs { std.sys.Fs } {
+    let qslug = slugify(query)
+    let qlow = lower_str(query)
+    let no_games: Vec<Game> = []
+    let candidates = discover_games(cfg, no_games)
+    let partial: Option<DiscoveryCandidate> = .None
+    for c in move candidates {
+        if (c.slug == qslug || lower_str(c.title) == qlow) {
+            return .Some(c)
+        }
+        if (partial.is_none() && !qlow.is_empty()) {
+            let t = lower_str(c.title)
+            if (t.contains(qlow) || qlow.contains(t)) {
+                partial = .Some(c)
+            }
+        }
+    }
+    partial
+}
+
+pub fn onboard_candidate(cfg: Config, name: str, exe_hint: str) -> Option<DiscoveryCandidate> needs { std.sys.Fs } {
+    let title = name.trim()
+    if (title.is_empty()) {
+        return .None
+    }
+    let exe = expand_home_path(exe_hint.trim(), cfg)
+    let found = find_candidate_by_name(cfg, title)
+    if (found is .Some(cand)) {
+        let c = cand.clone()
+        if (!exe.is_empty()) {
+            c.executable = exe.clone()
+        }
+        if (c.engine.is_empty() && !c.executable.is_empty()) {
+            let exe_parent = parent_dir(c.executable)
+            let dirs: Vec<str> = []
+            if (!exe_parent.is_empty()) {
+                dirs = scan_game_save_dirs(exe_parent, cfg.ignore_globs)
+            }
+            let hint = detect_engine_hint(c.executable, dirs)
+            if (hint.is_empty()) {
+                hint = detect_engine_from_exe(c.executable)
+            }
+            c.engine = hint
+        }
+        if (c.detected_paths.len() == 0 && !c.executable.is_empty()) {
+            let exe_parent = parent_dir(c.executable)
+            if (!exe_parent.is_empty()) {
+                let dirs = scan_game_save_dirs(exe_parent, cfg.ignore_globs)
+                c.detected_paths = dirs_to_live_paths(dirs)
+            }
+        }
+        return .Some(c)
+    }
+    if (exe.is_empty()) {
+        return .None
+    }
+    let slug = slugify(title)
+    let low_exe = lower_str(exe)
+    let platform: GamePlatform = if (low_exe.ends_with(".exe")) { .Emulated } else { .LinuxNative }
+    if (is_archive_name(exe)) {
+        platform = .Archive
+    }
+    let paths: Vec<LivePathSpec> = []
+    let engine = ""
+    let exe_parent = parent_dir(exe)
+    if (!exe_parent.is_empty()) {
+        let dirs = scan_game_save_dirs(exe_parent, cfg.ignore_globs)
+        paths = dirs_to_live_paths(dirs)
+        engine = detect_engine_hint(exe, dirs)
+    }
+    if (engine.is_empty()) {
+        engine = detect_engine_from_exe(exe)
+    }
+    .Some(DiscoveryCandidate {
+        slug,
+        title: title.clone(),
+        platform,
+        executable: exe,
+        prefix: "",
+        cover_path: "",
+        engine,
+        steam_appid: "",
+        detected_paths: paths,
+        confidence: "low",
+        notes: "manual",
+        already_managed: false,
+    })
+}

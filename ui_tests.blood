@@ -1,0 +1,457 @@
+namespace bonfire
+
+test "palette matches the Heroic-inspired dark specification" {
+    let p = palette()
+    assert p.canvas == ui.Color.from_rgb(0x12141au32, 1.0)
+    assert p.sidebar == ui.Color.from_rgb(0x181b23u32, 1.0)
+    assert p.surface == ui.Color.from_rgb(0x1f232eu32, 1.0)
+    assert p.card == ui.Color.from_rgb(0x232835u32, 1.0)
+    assert p.card_hover == ui.Color.from_rgb(0x2b3142u32, 1.0)
+    assert p.border == ui.Color.from_rgb(0x30374au32, 1.0)
+    assert p.accent == ui.Color.from_rgb(0x3b82f6u32, 1.0)
+    assert p.accent_hover == ui.Color.from_rgb(0x5b9dffu32, 1.0)
+    assert p.accent_pressed == ui.Color.from_rgb(0x2563ebu32, 1.0)
+    assert p.text == ui.Color.from_rgb(0xf3f4f6u32, 1.0)
+    assert p.text_secondary == ui.Color.from_rgb(0x9ca3afu32, 1.0)
+    assert p.muted == ui.Color.from_rgb(0x6b7280u32, 1.0)
+    assert p.synced == ui.Color.from_rgb(0x22c55eu32, 1.0)
+    assert p.modified == ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    assert p.conflict == ui.Color.from_rgb(0xef4444u32, 1.0)
+    assert p.archived == ui.Color.from_rgb(0xa78bfau32, 1.0)
+    assert status_color(.Synced) == p.synced
+    assert status_color(.Conflict) == p.conflict
+    assert status_color(.Missing) == p.conflict
+    assert status_color(.LocalNewer) == p.modified
+    assert status_color(.Archived) == p.archived
+    assert SIDEBAR_W == 230.0
+}
+
+test "cover seeds and bold monograms are stable and deterministic" {
+    assert cover_hash("hades") == cover_hash("hades")
+    assert cover_hash("hades") != cover_hash("celeste")
+    assert cover_hash("") != 0u64
+    assert monogram_for("Hades") == "HA"
+    assert monogram_for("Hollow Knight") == "HK"
+    assert monogram_for("The Witcher 3") == "W3"
+    assert monogram_for("Cyberpunk 2077") == "C2"
+    assert monogram_for("!!!") == "BF"
+}
+
+test "faceted cover art and brand mark stay within canvas limits" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 320.0, 150.0), 0u64)
+    cover_paint(cover_hash("hades"), 320.0, 150.0, mut c)
+    assert ui.canvas.Ctx.tri_len(c) >= 12u64
+    assert ui.canvas.Ctx.tri_len(c) <= ui.canvas.CTX_TRIS
+    assert ui.canvas.Ctx.len(c) >= 4u64
+    assert ui.canvas.Ctx.len(c) <= ui.canvas.CTX_STROKES
+    assert ui.canvas.Ctx.dropped(c) == 0u64
+    let b = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 36.0, 36.0), 0u64)
+    brand_paint(36.0, mut b)
+    assert ui.canvas.Ctx.tri_len(b) == 6u64
+    assert ui.canvas.Ctx.len(b) == 2u64
+    assert ui.canvas.Ctx.dropped(b) == 0u64
+    // Degenerate sizes are ignored rather than trapping.
+    let z = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 0.0, 0.0), 0u64)
+    cover_paint(7u64, 0.0, 0.0, mut z)
+    brand_paint(-4.0, mut z)
+    assert ui.canvas.Ctx.tri_len(z) == 0u64
+    assert ui.canvas.Ctx.len(z) == 0u64
+}
+
+test "filters, attention, and derived counts match status kinds" {
+    assert game_in_filter(.Synced, .All)
+    assert !game_in_filter(.Synced, .Modified)
+    assert game_in_filter(.LocalNewer, .Modified)
+    assert game_in_filter(.CloudNewer, .Modified)
+    assert game_in_filter(.Conflict, .Conflict)
+    assert game_in_filter(.Missing, .Conflict)
+    assert game_in_filter(.Archived, .Archived)
+    assert game_in_filter(.Archived, .All)
+    assert is_attention_kind(.LocalNewer)
+    assert is_attention_kind(.CloudNewer)
+    assert is_attention_kind(.Conflict)
+    assert is_attention_kind(.Missing)
+    assert !is_attention_kind(.Synced)
+    assert !is_attention_kind(.Archived)
+
+    let s = demo_state()
+    assert s.games.len() == 6u64
+    assert visible_game_indices(s).len() == 6u64
+    assert attention_count(s) == 4u64
+    assert attention_game_indices(s).len() == 4u64
+    assert archive_count(s) == 3u64
+    assert archive_bytes(s) > 10_000_000u64
+    assert unmanaged_candidate_count(s) == 2u64
+    assert unmanaged_candidate_indices(s).len() == 2u64
+
+    let s_mod = demo_state()
+    s_mod.filter = .Modified
+    assert visible_game_indices(s_mod).len() == 2u64
+    let s_conf = demo_state()
+    s_conf.filter = .Conflict
+    assert visible_game_indices(s_conf).len() == 2u64
+    let s_arch = demo_state()
+    s_arch.filter = .Archived
+    assert visible_game_indices(s_arch).len() == 1u64
+    let s_sync = demo_state()
+    s_sync.filter = .Synced
+    assert visible_game_indices(s_sync).len() == 1u64
+    let s_q = demo_state()
+    s_q.search = "witcher"
+    let hits = visible_game_indices(s_q)
+    assert hits.len() == 1u64
+    assert hits[0u64] == 3u64
+    let s_q2 = demo_state()
+    s_q2.search = "KNIGHT"
+    assert visible_game_indices(s_q2).len() == 1u64
+}
+
+test "navigate handles tabs, detail selection, toast dismissal, and manual add validation" {
+    let s = demo_state()
+    assert s.selected is .None
+    let eff = navigate(mut s, UiMsg.OpenGame(0u64))
+    match eff {
+        .LoadSnapshots(ix) => assert ix == 0u64
+        _ => assert false
+    }
+    match s.selected {
+        .Some(ix) => assert ix == 0u64
+        .None => assert false
+    }
+    let eff2 = navigate(mut s, UiMsg.Tab(.Attention))
+    assert eff2 is UiEffect.None
+    assert s.tab == .Attention
+    assert s.selected is .None
+    assert s.snapshots.len() == 0u64
+    navigate(mut s, UiMsg.DismissToast)
+    assert s.toast is .None
+
+    // Empty form is refused with a toast and no effect.
+    let eff3 = navigate(mut s, UiMsg.AddManual)
+    assert eff3 is UiEffect.None
+    assert s.toast is .Some(_)
+
+    navigate(mut s, UiMsg.ManualTitle("Blue Prince"))
+    navigate(mut s, UiMsg.ManualSlug(""))
+    navigate(mut s, UiMsg.ManualPath("/home/demo/saves/blue-prince"))
+    let eff4 = navigate(mut s, UiMsg.AddManual)
+    match eff4 {
+        .AddManual(game) => {
+            assert game.slug == "blue-prince"
+            assert game.title == "Blue Prince"
+            assert game.platform is .LinuxNative
+            assert game.mode is .CopySync
+            assert game.live_paths.len() == 1u64
+            assert game.live_paths[0u64].path == "/home/demo/saves/blue-prince"
+        }
+        _ => assert false
+    }
+
+    // Existing slug is rejected in pure code.
+    navigate(mut s, UiMsg.ManualTitle("Hades"))
+    navigate(mut s, UiMsg.ManualSlug("hades"))
+    navigate(mut s, UiMsg.ManualPath("/tmp/hades"))
+    let eff5 = navigate(mut s, UiMsg.AddManual)
+    assert eff5 is UiEffect.None
+    assert s.toast is .Some(_)
+}
+
+test "navigate requests sync, snapshot, restore, onboarding, and folder effects" {
+    let s = demo_state()
+    let e_sync = navigate(mut s, UiMsg.SyncGame(1u64, .Push))
+    match e_sync {
+        .Sync(ix, dir) => {
+            assert ix == 1u64
+            assert dir is .Push
+        }
+        _ => assert false
+    }
+    let e_snap = navigate(mut s, UiMsg.SnapshotGame(0u64))
+    match e_snap {
+        .Snapshot(ix) => assert ix == 0u64
+        _ => assert false
+    }
+    let e_restore = navigate(mut s, UiMsg.RestoreSnapshot(0u64, 1u64))
+    match e_restore {
+        .Restore(ix, six) => {
+            assert ix == 0u64
+            assert six == 1u64
+        }
+        _ => assert false
+    }
+    let e_onboard = navigate(mut s, UiMsg.Onboard(0u64))
+    match e_onboard {
+        .Onboard(cix) => assert cix == 0u64
+        _ => assert false
+    }
+    let e_drive = navigate(mut s, UiMsg.OpenDrive(0u64))
+    match e_drive {
+        .OpenPath(path) => assert path == game_dir(s.cfg, "hades")
+        _ => assert false
+    }
+    let e_live = navigate(mut s, UiMsg.OpenLive(0u64))
+    match e_live {
+        .OpenPath(path) => assert path.contains("Hades")
+        _ => assert false
+    }
+    navigate(mut s, UiMsg.DismissToast)
+    navigate(mut s, UiMsg.OpenLive(4u64))
+    assert s.toast is .Some(_)
+
+    // Managed candidate can no longer be onboarded.
+    let s2 = demo_state()
+    s2.candidates[0u64].already_managed = true
+    assert unmanaged_candidate_count(s2) == 1u64
+    let e_managed = navigate(mut s2, UiMsg.Onboard(0u64))
+    assert e_managed is UiEffect.None
+}
+
+test "onboarding snippet and confidence helpers are well-formed" {
+    let s = demo_state()
+    let g = s.games[0u64]
+    let snippet = onboarding_snippet(g, g.live_paths[0u64].path)
+    assert snippet.contains("# Bonfire agent onboarding")
+    assert snippet.contains("bonfire --json discover")
+    assert snippet.contains("bonfire add --slug \"hades\" --title \"Hades\" --live-path")
+    assert snippet.contains("bonfire sync \"hades\" --direction push")
+    assert snippet.contains("bonfire wrap --game \"hades\" --")
+    assert confidence_label("high") == "High confidence"
+    assert confidence_label("medium") == "Medium confidence"
+    assert confidence_label("low") == "Low confidence"
+    assert contains_ci("Hollow Knight", "KNIGHT")
+    assert !contains_ci("Hollow Knight", "hades")
+    assert contains_ci("abc", "")
+    assert confidence_color("high") == palette().synced
+    assert confidence_color("low") == palette().muted
+}
+
+test "headless frames declare content for every tab and the game detail view" {
+    let tabs: [UiTab; 6] = [.Library, .Attention, .Discover, .Archives, .Activity, .Settings]
+    for ti in 0..6u64 {
+        let st = demo_state_for(tabs[ti])
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+        w.prefer(.Instant)
+        let kind = w.step_with(st, mut sh, ui.OutlineText {}, draw_app)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        assert w.slab.v.decl.len() > 50u64
+        assert w.slab.v.decl.canvases.len() >= 1u64
+        assert w.slab.v.decl.strokes.len() > 0u64
+        assert w.a11y_count() > 10u64
+    }
+
+    // Game Detail view with hero banner, conflict callout, snapshots, archives and snippet.
+    let ds = demo_detail_state()
+    let dsh = ui.Window.headless(.Dark)
+    let dw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw.prefer(.Instant)
+    let dkind = dw.step_with(ds, mut dsh, ui.OutlineText {}, draw_app)
+    assert !(dkind is ui.engine.FrameKind.Idle)
+    assert dw.slab.v.decl.len() > 60u64
+    assert dw.slab.v.decl.canvases.len() >= 2u64
+    assert dw.slab.v.decl.strokes.len() > 0u64
+    assert dw.a11y_count() > 10u64
+}
+
+test "headless frame renders an empty vault and a warning toast without trapping" {
+    let s = demo_state_with_toast()
+    s.games.clear()
+    s.statuses.clear()
+    s.candidates.clear()
+    s.activity.clear()
+    s.tab = .Library
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<UiMsg>(1024u64, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let kind = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    assert w.slab.v.decl.len() > 20u64
+    assert w.slab.v.decl.canvases.len() >= 1u64
+
+    // Discover with no candidates still renders the inline manual Add Game form.
+    let s2 = demo_state_for(.Discover)
+    s2.candidates.clear()
+    let sh2 = ui.Window.headless(.Dark)
+    let w2 = ui.Scene.open<UiMsg>(1024u64, 1280.0, 800.0)
+    w2.prefer(.Instant)
+    let _ = w2.step_with(s2, mut sh2, ui.OutlineText {}, draw_app)
+    assert w2.slab.v.decl.len() > 30u64
+}
+
+
+test "library frame lays out three poster columns and the detail hero is 190pt" {
+    let st = demo_state()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw_app)
+    // Sidebar brand mark plus six poster card covers.
+    assert w.slab.v.decl.canvases.len() == 7u64
+    assert w.slab.v.decl.strokes.len() > 0u64
+    let c1 = w.slab.shown.presented[w.slab.v.decl.canvases[1u64].node.to_u64()]
+    let c2 = w.slab.shown.presented[w.slab.v.decl.canvases[2u64].node.to_u64()]
+    let c3 = w.slab.shown.presented[w.slab.v.decl.canvases[3u64].node.to_u64()]
+    let c4 = w.slab.shown.presented[w.slab.v.decl.canvases[4u64].node.to_u64()]
+    assert c1.y == c2.y && c2.y == c3.y
+    assert c1.x < c2.x && c2.x < c3.x
+    assert c4.y > c1.y
+    assert c1.w > 300.0 && c1.w < 340.0
+
+    let ds = demo_detail_state()
+    let dsh = ui.Window.headless(.Dark)
+    let dw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(ds, mut dsh, ui.OutlineText {}, draw_app)
+    assert dw.slab.v.decl.canvases.len() == 2u64
+    let hero = dw.slab.shown.presented[dw.slab.v.decl.canvases[1u64].node.to_u64()]
+    assert hero.h == 190.0
+    assert hero.w == 994.0
+}
+
+priv fn ui_test_step(mut st: UiState, move m: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    let effect = navigate(mut st, move m)
+    match move effect {
+        .LoadSnapshots(_) => {}
+        _ => {}
+    }
+    cmds
+}
+
+test "clicking a poster card opens detail, Back returns, chips filter, toast dismisses" {
+    let s = demo_state()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    let card_id = ui.key("root").child("main").child("content").child("library_view").child("library_scroll").child("games_grid").index(0u64)
+    w.input_with(mut s, .Activate { id: card_id }, draw_app, ui_test_step)
+    match s.selected {
+        .Some(ix) => assert ix == 0u64
+        .None => assert false
+    }
+    let dk = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    assert !(dk is ui.engine.FrameKind.Idle)
+    let back_id = ui.key("root").child("main").child("content").child("detail_view").child("detail_top").child("back")
+    w.input_with(mut s, .Activate { id: back_id }, draw_app, ui_test_step)
+    assert s.selected is .None
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    assert w.slab.v.decl.canvases.len() == 7u64
+
+    let f = demo_state()
+    let fsh = ui.Window.headless(.Dark)
+    let fw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    fw.prefer(.Instant)
+    let _ = fw.step_with(f, mut fsh, ui.OutlineText {}, draw_app)
+    let chip_id = ui.key("root").child("main").child("content").child("library_view").child("header_wrap").child("chips").child("chip_conflict")
+    fw.input_with(mut f, .Activate { id: chip_id }, draw_app, ui_test_step)
+    assert f.filter is .Conflict
+    let _ = fw.step_with(f, mut fsh, ui.OutlineText {}, draw_app)
+    assert fw.slab.v.decl.canvases.len() == 3u64
+
+    let t = demo_state()
+    assert t.toast is .Some(_)
+    let tsh = ui.Window.headless(.Dark)
+    let tw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    tw.prefer(.Instant)
+    let _ = tw.step_with(t, mut tsh, ui.OutlineText {}, draw_app)
+    let dismiss_id = ui.key("root").child("main").child("toast_wrap").child("toast").child("dismiss")
+    tw.input_with(mut t, .Activate { id: dismiss_id }, draw_app, ui_test_step)
+    assert t.toast is .None
+    let _ = tw.step_with(t, mut tsh, ui.OutlineText {}, draw_app)
+    assert tw.slab.v.decl.canvases.len() == 7u64
+}
+
+test "run_ui wires into a main-like Host and WindowHost provider" {
+    if false {
+        provide { std.sys.Host, ui.WindowHost } {
+            let _ = run_ui()
+        }
+    }
+    assert true
+}
+
+test "headless frames expose detail conflict controls, Restore, Copy, manual form, archives, and settings actions" {
+    // Detail with a conflict callout, snapshots Restore, and onboarding Copy snippet.
+    let s = demo_state()
+    s.selected = .Some(3u64)
+    s.toast = .None
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    let base = ui.key("root").child("main").child("content").child("detail_view").child("detail_scroll")
+    let keep = base.child("conflict_callout").child("choices").child("keep_local")
+    let cloud = base.child("conflict_callout").child("choices").child("use_cloud")
+    let restore = base.child("detail_cols").child("saves_col").child("snapshots_card").index(0u64).child("restore")
+    let copy = base.child("onboarding_card").child("ob_head").child("copy")
+    assert w.slab.v.decl.find(keep) is .Some(_)
+    assert w.slab.v.decl.find(cloud) is .Some(_)
+    assert w.slab.v.decl.find(restore) is .Some(_)
+    assert w.slab.v.decl.find(copy) is .Some(_)
+    assert w.slab.v.decl.canvases.len() == 2u64
+    assert w.slab.v.decl.strokes.len() > 0u64
+
+    // Discover: inline manual Add Game form (Title, Slug, Live Path) and candidate Onboard.
+    let d = demo_state_for(.Discover)
+    let dsh = ui.Window.headless(.Dark)
+    let dw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(d, mut dsh, ui.OutlineText {}, draw_app)
+    let dbase = ui.key("root").child("main").child("content").child("discover_view").child("discover_scroll")
+    assert dw.slab.v.decl.find(dbase.child("manual_card").child("manual_fields").child("f_title").child("manual_title")) is .Some(_)
+    assert dw.slab.v.decl.find(dbase.child("manual_card").child("manual_fields").child("f_slug").child("manual_slug")) is .Some(_)
+    assert dw.slab.v.decl.find(dbase.child("manual_card").child("manual_fields").child("f_path").child("manual_path")) is .Some(_)
+    assert dw.slab.v.decl.find(dbase.child("manual_card").child("manual_fields").child("add_manual")) is .Some(_)
+    assert dw.slab.v.decl.find(dbase.index(0u64).child("onboard")) is .Some(_)
+
+    // Archives: Open Folder action on a migrated archive.
+    let a = demo_state_for(.Archives)
+    let ash = ui.Window.headless(.Dark)
+    let aw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    aw.prefer(.Instant)
+    let _ = aw.step_with(a, mut ash, ui.OutlineText {}, draw_app)
+    let abase = ui.key("root").child("main").child("content").child("archives_view").child("archives_scroll")
+    assert aw.slab.v.decl.find(abase.index(0u64).child("open_folder")) is .Some(_)
+    assert aw.slab.v.decl.find(abase.index(1u64).child("open_folder")) is .Some(_)
+
+    // Settings: Rebuild Registry / Refresh Library / Open Drive Root.
+    let g = demo_state_for(.Settings)
+    let gsh = ui.Window.headless(.Dark)
+    let gw = ui.Scene.open<UiMsg>(4096u64, 1280.0, 800.0)
+    gw.prefer(.Instant)
+    let _ = gw.step_with(g, mut gsh, ui.OutlineText {}, draw_app)
+    let gbase = ui.key("root").child("main").child("content").child("settings_view").child("settings_scroll").child("maintenance_card").child("maint_actions")
+    assert gw.slab.v.decl.find(gbase.child("rebuild")) is .Some(_)
+    assert gw.slab.v.decl.find(gbase.child("refresh_library")) is .Some(_)
+    assert gw.slab.v.decl.find(gbase.child("open_drive_root")) is .Some(_)
+}
+
+test "conflict callout directives and copy snippet map to Push, Pull, and CopySnippet effects" {
+    let s = demo_state()
+    s.selected = .Some(3u64)
+    let keep = navigate(mut s, UiMsg.SyncGame(3u64, .Push))
+    match keep {
+        .Sync(ix, dir) => {
+            assert ix == 3u64
+            assert dir is .Push
+        }
+        _ => assert false
+    }
+    let use_cloud = navigate(mut s, UiMsg.SyncGame(3u64, .Pull))
+    match use_cloud {
+        .Sync(ix, dir) => {
+            assert ix == 3u64
+            assert dir is .Pull
+        }
+        _ => assert false
+    }
+    let copy = navigate(mut s, UiMsg.CopySnippet)
+    assert copy is UiEffect.CopySnippet
+    let root = navigate(mut s, UiMsg.OpenDriveRoot)
+    match root {
+        .OpenPath(path) => assert path == s.cfg.cloud_root
+        _ => assert false
+    }
+    let rebuild = navigate(mut s, UiMsg.RebuildRegistry)
+    assert rebuild is UiEffect.RebuildRegistry
+}
